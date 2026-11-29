@@ -102,6 +102,8 @@ function MonthYearSelect({
 }) {
   const current = options.find((option) => option.value === value);
   return (
+    // 非模态属有意差异：轻量菜单不锁定页面滚动、不圈定焦点（与图表导出菜单同款口径），
+    // 与模态弹窗/抽屉不同——后者锁定背景滚动，滚动语义见 specs overlay-scroll-behavior。
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>
         <button

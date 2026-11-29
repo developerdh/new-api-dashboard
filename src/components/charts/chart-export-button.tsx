@@ -102,7 +102,8 @@ export function ChartExportButton({
   const menuLabel = label === "导出 HTML" ? "导出" : label;
 
   return (
-    // 非模态：不锁定页面滚动，滚动条不消失（与 dashcam 日期选择器同款口径）
+    // 非模态属有意差异：轻量菜单不锁定页面滚动、不圈定焦点（与 dashcam 日期选择器同款口径），
+    // 与模态弹窗/抽屉不同——后者锁定背景滚动，滚动语义见 specs overlay-scroll-behavior。
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>
         <Button
