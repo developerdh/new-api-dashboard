@@ -226,8 +226,7 @@ export function OverviewClient() {
 
   return (
     <main className="flex flex-col gap-6">
-      {/* 非模态：不锁定页面滚动，滚动条不消失 */}
-      <Dialog modal={false} open={rankingOpen} onOpenChange={setRankingOpen}>
+      <Dialog open={rankingOpen} onOpenChange={setRankingOpen}>
         <header className="flex flex-wrap items-end justify-between gap-3">
           <div className="flex flex-col gap-1">
             <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-primary">
