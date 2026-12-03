@@ -93,7 +93,14 @@ export function ConversationTable({
             <TableCell className="whitespace-nowrap font-mono text-xs">
               {formatDateTimeSecond(row.lastEpoch)}
             </TableCell>
-            <TableCell className="text-right tabular-nums whitespace-nowrap">
+            <TableCell
+              className="text-right tabular-nums whitespace-nowrap"
+              title={
+                row.matchedCount !== undefined && row.matchedCount < row.requestCount
+                  ? `时间窗内共 ${row.requestCount} 轮，其中 ${row.matchedCount} 轮命中当前筛选`
+                  : undefined
+              }
+            >
               <span className={row.requestCount > 1 ? "font-semibold" : ""}>{row.requestCount}</span>
             </TableCell>
             <TableCell className="whitespace-nowrap">

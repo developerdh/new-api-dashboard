@@ -61,6 +61,7 @@ export async function GET(
       start: query.start,
       end: query.end,
       maxDays: dashcamMaxWindowDays(),
+      ...(query.before === undefined ? {} : { before: query.before }),
     });
 
     // 轮次 token 首选索引字段（采集端提取）；旧数据没有字段才读时水合兜底，
@@ -89,6 +90,10 @@ export async function GET(
       }),
       total: thread.total,
       truncated: thread.truncated,
+      hasOlder: thread.hasOlder,
+      ...(thread.nextCursor === undefined ? {} : { nextCursor: thread.nextCursor }),
+      rangeStart: thread.rangeStart,
+      rangeEnd: thread.rangeEnd,
       scannedDates: thread.scannedDates,
     };
     return ok(data, meta);

@@ -71,4 +71,26 @@ describe("parseThreadQuery", () => {
     expect(parsed.end).toBe(DAY_START + 86_400);
     expect(() => parseThreadQuery("0123456789abcdef", q({ date: "2026-11-31" }))).toThrow();
   });
+
+  const TRACE = "0123456789abcdef0123456789abcdef";
+
+  it("before 游标缺省时返回 undefined", () => {
+    const parsed = parseThreadQuery("0123456789abcdef", q({ date: "2026-11-13" }));
+    expect(parsed.before).toBeUndefined();
+  });
+
+  it("before 游标合法时解析为毫秒与 traceId", () => {
+    const parsed = parseThreadQuery(
+      "0123456789abcdef",
+      q({ date: "2026-11-13", before: `1763000000000:${TRACE}` }),
+    );
+    expect(parsed.before).toEqual({ at: 1_763_000_000_000, traceId: TRACE });
+  });
+
+  it("before 游标非法时拒绝", () => {
+    const base = { date: "2026-11-13" };
+    expect(() => parseThreadQuery("0123456789abcdef", q({ ...base, before: "abc" }))).toThrow();
+    expect(() => parseThreadQuery("0123456789abcdef", q({ ...base, before: "-1:abc" }))).toThrow();
+    expect(() => parseThreadQuery("0123456789abcdef", q({ ...base, before: "123:short" }))).toThrow();
+  });
 });

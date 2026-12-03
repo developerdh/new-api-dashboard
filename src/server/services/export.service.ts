@@ -9,8 +9,16 @@
  * - modelsTrend   → 模型 × 桶明细（消耗分布卡数据：桶起点/标签/模型/消耗/Token/请求数；可选 userId）
  * - userModels    → 单用户模型分布（模型/消耗/Token 拆分/占比，必须带 userId）
  *
- * CSV：UTF-8 BOM（Excel 兼容）、引号/逗号/换行转义、英文表头、流式输出。
+ * CSV：UTF-8 BOM（Excel 兼容）、引号/逗号/换行转义、中文表头、可读数值格式
+ * （额度→美元、Token→<0.1M 千分位否则 M 单位、请求数→千分位、占比→百分比、桶起点→东八区）、流式输出。
  */
+import {
+  formatDateTimeIso,
+  formatNumber,
+  formatPercent,
+  formatQuota,
+  formatTokenExport,
+} from "@/lib/format";
 import { cacheKey } from "@/server/cache";
 import {
   QueryValidationError,
@@ -59,42 +67,35 @@ export interface ExportPayload {
 export const CSV_BOM = "\uFEFF";
 
 const EXPORT_HEADERS: Record<ExportDataset, readonly string[]> = {
-  usersRanking: [
-    "user_id",
-    "display_name",
-    "username",
-    "total_quota",
-    "total_tokens",
-    "request_count",
-  ],
+  usersRanking: ["用户ID", "显示名称", "用户名", "消耗额度($)", "消耗Token", "请求次数"],
   trend: [
-    "bucket_start",
-    "bucket_label",
-    "total_quota",
-    "total_tokens",
-    "prompt_tokens",
-    "completion_tokens",
-    "request_count",
+    "桶起点",
+    "桶标签",
+    "消耗额度($)",
+    "消耗Token",
+    "输入Token",
+    "输出Token",
+    "请求次数",
   ],
-  modelsRanking: ["model_name", "total_quota", "total_tokens", "request_count", "avg_cost"],
+  modelsRanking: ["模型", "消耗额度($)", "消耗Token", "请求次数", "单次平均成本($)"],
   modelsTrend: [
-    "bucket_start",
-    "bucket_label",
-    "model_name",
-    "total_quota",
-    "total_tokens",
-    "prompt_tokens",
-    "completion_tokens",
-    "request_count",
+    "桶起点",
+    "桶标签",
+    "模型",
+    "消耗额度($)",
+    "消耗Token",
+    "输入Token",
+    "输出Token",
+    "请求次数",
   ],
   userModels: [
-    "model_name",
-    "total_quota",
-    "total_tokens",
-    "prompt_tokens",
-    "completion_tokens",
-    "prompt_share",
-    "completion_share",
+    "模型",
+    "消耗额度($)",
+    "消耗Token",
+    "输入Token",
+    "输出Token",
+    "输入占比",
+    "输出占比",
   ],
 };
 
@@ -169,37 +170,37 @@ function csvPayload(
   };
 }
 
-/** 行映射（导出为原始数值，前端/Excel 自行格式化）。 */
+/** 行映射（导出为可读格式，口径与页面展示一致，见 specs csv-export）。 */
 export function rowsForUsersRanking(rows: UserRankingRow[]): unknown[][] {
   return rows.map((row) => [
     row.userId,
     row.displayName ?? "",
     row.username,
-    row.totalQuota,
-    row.totalTokens,
-    row.requestCount,
+    formatQuota(row.totalQuota),
+    formatTokenExport(row.totalTokens),
+    formatNumber(row.requestCount),
   ]);
 }
 
 export function rowsForTrend(points: TrendPoint[]): unknown[][] {
   return points.map((point) => [
-    point.bucketStart,
+    formatDateTimeIso(point.bucketStart),
     point.label,
-    point.totalQuota,
-    point.totalTokens,
-    point.promptTokens,
-    point.completionTokens,
-    point.requestCount,
+    formatQuota(point.totalQuota),
+    formatTokenExport(point.totalTokens),
+    formatTokenExport(point.promptTokens),
+    formatTokenExport(point.completionTokens),
+    formatNumber(point.requestCount),
   ]);
 }
 
 export function rowsForModelsRanking(rows: ModelRankingRow[]): unknown[][] {
   return rows.map((row) => [
     row.modelName,
-    row.totalQuota,
-    row.totalTokens,
-    row.requestCount,
-    row.avgCost,
+    formatQuota(row.totalQuota),
+    formatTokenExport(row.totalTokens),
+    formatNumber(row.requestCount),
+    formatQuota(row.avgCost),
   ]);
 }
 
@@ -207,14 +208,14 @@ export function rowsForModelsRanking(rows: ModelRankingRow[]): unknown[][] {
 export function rowsForModelsTrend(series: ModelTrendSeries[]): unknown[][] {
   return series.flatMap((model) =>
     model.points.map((point) => [
-      point.bucketStart,
+      formatDateTimeIso(point.bucketStart),
       point.label,
       model.modelName,
-      point.totalQuota,
-      point.totalTokens,
-      point.promptTokens,
-      point.completionTokens,
-      point.requestCount,
+      formatQuota(point.totalQuota),
+      formatTokenExport(point.totalTokens),
+      formatTokenExport(point.promptTokens),
+      formatTokenExport(point.completionTokens),
+      formatNumber(point.requestCount),
     ]),
   );
 }
@@ -222,12 +223,12 @@ export function rowsForModelsTrend(series: ModelTrendSeries[]): unknown[][] {
 export function rowsForUserModels(rows: UserModelRow[]): unknown[][] {
   return rows.map((row) => [
     row.modelName,
-    row.totalQuota,
-    row.totalTokens,
-    row.promptTokens,
-    row.completionTokens,
-    row.promptShare,
-    row.completionShare,
+    formatQuota(row.totalQuota),
+    formatTokenExport(row.totalTokens),
+    formatTokenExport(row.promptTokens),
+    formatTokenExport(row.completionTokens),
+    formatPercent(row.promptShare),
+    formatPercent(row.completionShare),
   ]);
 }
 

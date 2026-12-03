@@ -9,11 +9,14 @@
  * - 早停：命中 `limit + 1` 条即停，避免把整月索引读完；
  * - cursor 而非 offset：索引按天追加，offset 会因新数据漂移。
  */
-import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 
 import { getCache } from "@/server/cache";
 
 import { detectProtocol } from "./normalize";
+import type { ThreadCursor } from "./query";
 import {
   DASHCAM_DATE_PATTERN,
   DashcamQueryError,
@@ -34,15 +37,19 @@ import type {
 
 /** 单日索引缓存上限：超过则不缓存，避免大日文件把进程内 LRU 撑爆。 */
 export const DEFAULT_INDEX_CACHE_MAX_ENTRIES = 20_000;
-/** 单次请求最多扫描的索引行数（防御性上限，正常一天约 5.6k 行）。 */
+/** 单次请求最多扫描的索引行数（按请求明细扫描用，正常一天约 5.6k 行）。 */
 export const MAX_SCAN_ENTRIES = 200_000;
 /**
- * 聚合扫描的请求预算：一次性分组需要把窗口内的请求都读进来。
- * 2 万条约 10–15 MB 临时对象，是"能覆盖常见单日窗口"与"不把进程撑爆"之间的折中；
- * 超出时置 `partial` 让界面提示收窄范围（而不是静默给出不准的会话数）。
+ * 聚合扫描的分组数上限（防海量无 `sessionKey` 的未聚合请求撑爆内存）。
+ * 有 `sessionKey` 的长会话在 Map 里永远只占 1 条：即使某会话有数万轮也不会被截断，
+ * 达到上限后不再新建更早的分组（置 `partial`），但已建组会话的更早轮次仍会继续累全。
  */
-export const MAX_GROUP_SCAN_REQUESTS = 10_000;
-/** 单条线程最多返回的轮次数（再长只保留最近一段，避免一次读上千个 blob） */
+export const MAX_CONVERSATION_GROUPS = 20_000;
+/** 聚合结果缓存条目上限：组数超过该值不落 LRU，避免 `sizeOf` 对超大结果做 JSON.stringify。 */
+export const CONVERSATION_CACHE_MAX_GROUPS = 2_000;
+/** 单日索引超过该体积时改走分块流式扫描 + 指纹预筛，避免整文件读入内存。 */
+export const STREAM_INDEX_FILE_THRESHOLD_BYTES = 5 * 1024 * 1024;
+/** 单条线程最多返回的轮次数（每页上限，通过 `before` 游标向前翻页）。 */
 export const MAX_THREAD_TURNS = 200;
 /** 会话键哈希：16 位小写十六进制（采集侧 `sha256(key)[:16]`） */
 const SESSION_KEY_PATTERN = /^[0-9a-f]{16}$/;
@@ -51,6 +58,8 @@ const SESSION_KEY_PATTERN = /^[0-9a-f]{16}$/;
  * opencode，读取侧宽松校验——供应商演进加词时不要求看板同步发版（08-design §7）。
  */
 const HARNESS_PATTERN = /^[a-z0-9-]{1,32}$/;
+/** 流式扫描预筛：在整行 JSON.parse 之前快速提取调用方指纹（合法指纹不含转义字符）。 */
+const FAST_FP_PATTERN = /"u"\s*:\s*"([^"\\]+)"/;
 /** 索引解析结果缓存 TTL 下限/上限（毫秒）。 */
 const MIN_CACHE_TTL_MS = 1_000;
 const MAX_CACHE_TTL_MS = 300_000;
@@ -245,6 +254,89 @@ export async function readIndexDay(dir: string, date: string): Promise<ReadIndex
     cache.set(cacheKey, result, { ttl: dashcamCacheTtlMs() });
   }
   return result;
+}
+
+/**
+ * 分块流式按行读取单日 NDJSON：仅回调以 `\n` 结尾的完整非空行，
+ * 末尾无换行的半行与 `parseIndexText` 同口径丢弃（文件正在追加中）。
+ * 文件不存在返回 false。
+ */
+async function forEachIndexLine(
+  filePath: string,
+  onLine: (line: string) => void,
+): Promise<boolean> {
+  const stream = createReadStream(filePath, { encoding: "utf8", highWaterMark: 64 * 1024 });
+  let remainder = "";
+  try {
+    for await (const chunk of stream) {
+      const text = remainder + (chunk as string);
+      let start = 0;
+      let nl = text.indexOf("\n", start);
+      while (nl !== -1) {
+        const line = text.slice(start, nl).trim();
+        if (line !== "") onLine(line);
+        start = nl + 1;
+        nl = text.indexOf("\n", start);
+      }
+      remainder = text.slice(start);
+    }
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/**
+ * 访问单日索引：
+ * - 命中内存缓存或文件体积 ≤ 阈值 → 走 `readIndexDay` 共享 30s 日缓存；
+ * - 超大日文件 → 走 64KB 流式逐行回调 `onRawLine`，由调用方做指纹/会话键预筛，
+ *   避免整文件驻留内存与对其他用户行做无谓 `JSON.parse`。
+ */
+async function visitIndexDay(
+  dir: string,
+  date: string,
+  options: {
+    streamThresholdBytes?: number;
+    onEntry: (entry: DashcamIndexEntry) => void;
+    onRawLine: (line: string) => void;
+  },
+): Promise<boolean> {
+  if (!DASHCAM_DATE_PATTERN.test(date)) throw new DashcamQueryError("非法索引日期");
+  const cache = getCache();
+  const cacheKey = `dashcam:index:${dir}:${date}`;
+  const cached = cache.get(cacheKey) as ReadIndexResult | undefined;
+  if (cached !== undefined) {
+    if (!cached.exists) return false;
+    for (const entry of cached.entries) options.onEntry(entry);
+    return true;
+  }
+
+  const filePath = dashcamIndexPath(dir, date);
+  const threshold = options.streamThresholdBytes ?? STREAM_INDEX_FILE_THRESHOLD_BYTES;
+  let fileSize: number;
+  try {
+    fileSize = (await stat(filePath)).size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      cache.set(
+        cacheKey,
+        { entries: [], badLines: 0, partialTail: false, exists: false } satisfies ReadIndexResult,
+        { ttl: dashcamCacheTtlMs() },
+      );
+      return false;
+    }
+    throw error;
+  }
+
+  if (fileSize <= threshold) {
+    const day = await readIndexDay(dir, date);
+    if (!day.exists) return false;
+    for (const entry of day.entries) options.onEntry(entry);
+    return true;
+  }
+
+  return forEachIndexLine(filePath, options.onRawLine);
 }
 
 /* ------------------------------------------------------------------ */
@@ -466,25 +558,41 @@ export async function scanSessions(input: ScanInput): Promise<ScanResult> {
 /* 会话聚合                                                            */
 /* ------------------------------------------------------------------ */
 
+/** 比较两条请求谁更新：时间大者更新，同毫秒按 trace 升序（与 `compareDesc` 一致）。 */
+function isNewerRequest(
+  at: number,
+  traceId: string,
+  curAt: number,
+  curTraceId: string,
+): boolean {
+  if (at !== curAt) return at > curAt;
+  return traceId < curTraceId;
+}
+
 /**
- * 请求行 → 会话行。同一 `(指纹, 会话键)` 合并；没有会话键的请求各自成行。
- * 输入按时间倒序（scanSessions 的输出顺序），因此首条即最新一条。
+ * 请求行 → 会话行（纯函数，单测与通用转换用）。
+ * 同一用户下按 `sessionKey` 合并（跨 API Key 不拆分）；没有会话键的请求各自成行。
  */
 export function groupConversations(rows: DashcamSessionRow[]): DashcamConversationRow[] {
   const groups = new Map<string, {
     row: DashcamConversationRow;
     models: Set<string>;
+    lastAt: number;
   }>();
 
   for (const item of rows) {
-    const key = item.sessionKey === undefined ? `req:${item.date}:${item.traceId}` : `${item.fp}:${item.sessionKey}`;
+    const key =
+      item.sessionKey === undefined
+        ? `req:${item.date}:${item.traceId}:${item.fp}`
+        : `sess:${item.sessionKey}`;
+    const at = item.startedAt === "" ? item.startedAtEpoch * 1000 : Date.parse(item.startedAt) || item.startedAtEpoch * 1000;
     const existing = groups.get(key);
     if (existing === undefined) {
       groups.set(key, {
         models: new Set(item.model === "" ? [] : [item.model]),
+        lastAt: at,
         row: {
           ...(item.sessionKey === undefined ? {} : { sessionKey: item.sessionKey }),
-          fingerprint: item.fp,
           firstEpoch: item.startedAtEpoch,
           lastEpoch: item.startedAtEpoch,
           requestCount: 1,
@@ -508,11 +616,27 @@ export function groupConversations(rows: DashcamSessionRow[]): DashcamConversati
     if (item.responseTruncated) group.truncatedCount += 1;
     if (item.model !== "") existing.models.add(item.model);
     if (item.startedAtEpoch < group.firstEpoch) group.firstEpoch = item.startedAtEpoch;
+    if (isNewerRequest(at, item.traceId, existing.lastAt, group.last.traceId)) {
+      existing.lastAt = at;
+      group.lastEpoch = item.startedAtEpoch;
+      group.last = item;
+    }
   }
 
   return [...groups.values()]
     .map((entry) => ({ ...entry.row, models: [...entry.models] }))
-    .sort((a, b) => (b.lastEpoch - a.lastEpoch) || (a.last.traceId < b.last.traceId ? -1 : 1));
+    .sort(
+      (a, b) =>
+        (b.lastEpoch - a.lastEpoch) ||
+        (a.last.traceId < b.last.traceId ? -1 : a.last.traceId > b.last.traceId ? 1 : 0),
+    );
+}
+
+export interface ConversationScanInput extends ScanInput {
+  /** 分组上限覆盖（默认 `MAX_CONVERSATION_GROUPS`，仅单测可调小验证兜底路径） */
+  maxGroups?: number;
+  /** 单日流式读取阈值覆盖（默认 `STREAM_INDEX_FILE_THRESHOLD_BYTES`，仅单测验证流式路径） */
+  streamThresholdBytes?: number;
 }
 
 export interface ConversationScanResult {
@@ -520,8 +644,8 @@ export interface ConversationScanResult {
   /** 扫描范围内分组后的会话总数（与分页无关） */
   total: number;
   /**
-   * 是否因扫描预算只覆盖了部分请求。
-   * true 表示 `total` 偏小，界面要提示"请缩小范围或按日期收窄"。
+   * 是否因分组数上限只覆盖了部分会话。
+   * true 表示 `total` 偏小（但已展示出来的会话仍会继续累全其更早轮次）。
    */
   partial: boolean;
   scannedDates: string[];
@@ -529,34 +653,239 @@ export interface ConversationScanResult {
   hasMore: boolean;
 }
 
+interface CachedConversationGroups {
+  groups: DashcamConversationRow[];
+  partial: boolean;
+  scannedDates: string[];
+  unmatched: number;
+}
+
+function hashFingerprints(set: ReadonlySet<string>): string {
+  const sorted = [...set].sort().join(",");
+  return createHash("sha256").update(sorted).digest("hex").slice(0, 16);
+}
+
+function conversationCacheKey(input: ConversationScanInput, maxGroups: number): string {
+  const fpHash = hashFingerprints(input.fingerprints);
+  const knownHash = hashFingerprints(input.knownFingerprints);
+  const filters = [
+    input.sessionKey ?? "",
+    input.model ?? "",
+    input.status === undefined ? "" : String(input.status),
+    input.failedOnly === true ? "1" : "0",
+    input.stream === undefined ? "" : input.stream ? "1" : "0",
+  ].join("|");
+  return `dashcam:conv:${input.dir}:${input.start}:${input.end}:${input.maxDays}:${fpHash}:${knownHash}:${filters}:${maxGroups}`;
+}
+
 /**
- * 按会话聚合的分页：**先全量分组、再按 offset 切片**。
+ * 按会话聚合的分页：**按天流式原地聚合、再按 offset 切片**。
  *
- * 为什么不能按请求翻页：分组键是「会话最后活动时间」，而 cursor 定位的是单条请求时间。
- * 同一会话的请求可能横跨很宽的时间段，用请求级 cursor 翻页会让该会话以更早的
- * 最后活动时间在下一页重复出现。只有先分组再切片，翻页才稳定、不重不漏。
- *
- * 成本：每翻一页都重扫一遍索引（索引本身有 30s 进程内缓存，命中后是内存操作），
- * 因此用 `MAX_GROUP_SCAN_REQUESTS` 兜底，超出时置 `partial`。
+ * 与早期的「调 scanSessions 攒 10,000 条请求再分组」相比：
+ * 1. 不对全站记录排序，也不保留全量请求数组：一个上万轮的长会话在 Map 里永远只占 1 条，
+ *    列表轮次与点开线程弹窗（`scanThread`）同为窗口内全量统计，彻底消除内外不一致；
+ * 2. 同一用户下按 `sessionKey` 合并（跨 API Key 不拆分，与 `scanThread` 同口径）；
+ * 3. 开启「仅错误 / 流式 / 模型」等筛选时：筛选决定哪些会话入选，
+ *    会话的 `requestCount` 仍统计窗口内完整轮次（并在 `matchedCount` 记录命中轮次），
+ *    点开线程可查看完整上下文且总轮次内外一致；
+ * 4. 仅以 `MAX_CONVERSATION_GROUPS` 限制分组数防内存失控；触顶后优先淘汰筛选未命中的组
+ *    （零命中组本就不进结果，淘汰无信息损失），腾不出才不再新增更早分组并置 `partial`，
+ *    但仍继续扫完已建组会话的更早轮次；
+ * 5. 全量分组结果缓存 30s（组数 ≤ `CONVERSATION_CACHE_MAX_GROUPS`），翻页/切页大小直接命中内存。
  */
-export async function scanConversations(input: ScanInput): Promise<ConversationScanResult> {
-  const scan = await scanSessions({
-    ...input,
-    offset: 0,
-    cursor: undefined,
-    limit: MAX_GROUP_SCAN_REQUESTS,
-  });
-  const groups = groupConversations(scan.rows);
+export async function scanConversations(
+  input: ConversationScanInput,
+): Promise<ConversationScanResult> {
+  const maxGroups = input.maxGroups ?? MAX_CONVERSATION_GROUPS;
+  const cache = getCache();
+  const cacheKey = conversationCacheKey(input, maxGroups);
+  const cached = cache.get(cacheKey) as CachedConversationGroups | undefined;
+
+  let collected: CachedConversationGroups;
+  if (cached !== undefined) {
+    collected = cached;
+  } else {
+    const dates = listIndexDates(input.start, input.end, input.maxDays);
+    const startMs = input.start * 1000;
+    const endMs = input.end * 1000;
+    const hasFilter =
+      input.sessionKey !== undefined ||
+      input.model !== undefined ||
+      input.status !== undefined ||
+      input.failedOnly === true ||
+      input.stream !== undefined;
+
+    const groups = new Map<
+      string,
+      {
+        row: DashcamConversationRow;
+        models: Set<string>;
+        lastAt: number;
+        matchedCount: number;
+      }
+    >();
+    const scannedDates: string[] = [];
+    let unmatched = 0;
+    let partial = false;
+    // 筛选模式下零命中组的键集：触顶时优先淘汰它们（零命中组最终也会被结果层剔除，淘汰无信息损失）
+    const zeroMatchedKeys = new Set<string>();
+    const evictUnmatchedGroup = (): boolean => {
+      const first = zeroMatchedKeys.values().next();
+      if (first.done) return false;
+      zeroMatchedKeys.delete(first.value);
+      groups.delete(first.value);
+      return true;
+    };
+
+    const consumeEntry = (entry: DashcamIndexEntry, date: string): void => {
+      const at = entryEpochMillis(entry);
+      if (at < startMs || at >= endMs) return;
+      if (!input.knownFingerprints.has(entry.u)) unmatched += 1;
+      if (!input.fingerprints.has(entry.u)) return;
+
+      const matched = !hasFilter || matchesFilters(entry, input);
+      const startedAtEpoch = Math.floor(at / 1000);
+      const requestTruncated = (entry.tr & 1) === 1;
+      const responseTruncated = (entry.tr & 2) === 2;
+
+      if (entry.k === undefined) {
+        // 未聚合单请求：不满足筛选时直接跳过，不白占分组名额
+        if (!matched) return;
+        const key = `req:${date}:${entry.t}:${entry.u}`;
+        if (groups.has(key)) return;
+        if (groups.size >= maxGroups && !evictUnmatchedGroup()) {
+          partial = true;
+          return;
+        }
+        const row = toSessionRow(entry, date);
+        groups.set(key, {
+          models: new Set(entry.m === "" ? [] : [entry.m]),
+          lastAt: at,
+          matchedCount: 1,
+          row: {
+            firstEpoch: startedAtEpoch,
+            lastEpoch: startedAtEpoch,
+            requestCount: 1,
+            models: [],
+            failedCount: entry.s >= 400 ? 1 : 0,
+            truncatedCount: (requestTruncated ? 1 : 0) + (responseTruncated ? 1 : 0),
+            totalRequestBytes: entry.rq,
+            totalResponseBytes: entry.rs,
+            last: row,
+          },
+        });
+        return;
+      }
+
+      const key = `sess:${entry.k}`;
+      const existing = groups.get(key);
+      if (existing === undefined) {
+        if (groups.size >= maxGroups && !evictUnmatchedGroup()) {
+          partial = true;
+          return;
+        }
+        const row = toSessionRow(entry, date);
+        groups.set(key, {
+          models: new Set(entry.m === "" ? [] : [entry.m]),
+          lastAt: at,
+          matchedCount: matched ? 1 : 0,
+          row: {
+            sessionKey: entry.k,
+            firstEpoch: startedAtEpoch,
+            lastEpoch: startedAtEpoch,
+            requestCount: 1,
+            models: [],
+            failedCount: entry.s >= 400 ? 1 : 0,
+            truncatedCount: (requestTruncated ? 1 : 0) + (responseTruncated ? 1 : 0),
+            totalRequestBytes: entry.rq,
+            totalResponseBytes: entry.rs,
+            last: row,
+          },
+        });
+        if (!matched) zeroMatchedKeys.add(key);
+        return;
+      }
+
+      const group = existing.row;
+      group.requestCount += 1;
+      if (matched) {
+        if (existing.matchedCount === 0) zeroMatchedKeys.delete(key);
+        existing.matchedCount += 1;
+      }
+      group.totalRequestBytes += entry.rq;
+      group.totalResponseBytes += entry.rs;
+      if (entry.s >= 400) group.failedCount += 1;
+      if (requestTruncated) group.truncatedCount += 1;
+      if (responseTruncated) group.truncatedCount += 1;
+      if (entry.m !== "") existing.models.add(entry.m);
+      if (startedAtEpoch < group.firstEpoch) group.firstEpoch = startedAtEpoch;
+      if (isNewerRequest(at, entry.t, existing.lastAt, group.last.traceId)) {
+        existing.lastAt = at;
+        group.lastEpoch = startedAtEpoch;
+        group.last = toSessionRow(entry, date);
+      }
+    };
+
+    for (const date of dates) {
+      const exists = await visitIndexDay(input.dir, date, {
+        ...(input.streamThresholdBytes === undefined
+          ? {}
+          : { streamThresholdBytes: input.streamThresholdBytes }),
+        onEntry: (entry) => consumeEntry(entry, date),
+        onRawLine: (line) => {
+          // 预筛：若能快速识别出该行属于其他已知用户，直接跳过整行 JSON.parse
+          const fpMatch = FAST_FP_PATTERN.exec(line);
+          const fastFp = fpMatch?.[1];
+          if (
+            fastFp !== undefined &&
+            !input.fingerprints.has(fastFp) &&
+            input.knownFingerprints.has(fastFp)
+          ) {
+            return;
+          }
+          const parsed = parseIndexLine(line);
+          if (parsed !== null) consumeEntry(parsed, date);
+        },
+      });
+      if (exists) scannedDates.push(date);
+    }
+
+    const resultGroups: DashcamConversationRow[] = [];
+    for (const entry of groups.values()) {
+      if (hasFilter && entry.matchedCount === 0) continue;
+      resultGroups.push({
+        ...entry.row,
+        models: [...entry.models],
+        ...(hasFilter ? { matchedCount: entry.matchedCount } : {}),
+      });
+    }
+    resultGroups.sort(
+      (a, b) =>
+        (b.lastEpoch - a.lastEpoch) ||
+        (a.last.traceId < b.last.traceId ? -1 : a.last.traceId > b.last.traceId ? 1 : 0),
+    );
+
+    collected = {
+      groups: resultGroups,
+      partial,
+      scannedDates,
+      unmatched,
+    };
+    if (resultGroups.length <= CONVERSATION_CACHE_MAX_GROUPS) {
+      cache.set(cacheKey, collected, { ttl: dashcamCacheTtlMs() });
+    }
+  }
+
   const offset = input.offset ?? 0;
-  const page = groups.slice(offset, offset + input.limit);
+  const page = collected.groups.slice(offset, offset + input.limit);
 
   return {
     conversations: page,
-    total: groups.length,
-    partial: scan.hasMore,
-    scannedDates: scan.scannedDates,
-    unmatched: scan.unmatched,
-    hasMore: offset + input.limit < groups.length || scan.hasMore,
+    total: collected.groups.length,
+    partial: collected.partial,
+    scannedDates: collected.scannedDates,
+    unmatched: collected.unmatched,
+    hasMore: offset + input.limit < collected.groups.length || collected.partial,
   };
 }
 
@@ -572,13 +901,25 @@ export interface ThreadScanInput {
   start: number;
   end: number;
   maxDays: number;
+  /** 向前分页游标；缺省表示取最近一页 */
+  before?: ThreadCursor;
+  /** 单日流式读取阈值覆盖（默认 `STREAM_INDEX_FILE_THRESHOLD_BYTES`，仅单测验证流式路径） */
+  streamThresholdBytes?: number;
 }
 
 export interface ThreadScanResult {
   turns: DashcamThreadTurn[];
   fingerprints: string[];
+  /** 完整序列中的轮次总数（不受分页影响） */
   total: number;
+  /** 本次响应是否触及单页上限；等价于仍有更早轮次 */
   truncated: boolean;
+  hasOlder: boolean;
+  /** 继续向前翻页的游标，取当前页最早一轮 */
+  nextCursor?: string;
+  /** 当前页在完整序列中的序号范围 */
+  rangeStart: number;
+  rangeEnd: number;
   scannedDates: string[];
 }
 
@@ -594,32 +935,47 @@ export async function scanThread(input: ThreadScanInput): Promise<ThreadScanResu
     throw new DashcamQueryError("会话键不合法", [{ path: "sessionKey", message: "会话键必须是 16 位小写十六进制" }]);
   }
   const dates = listIndexDates(input.start, input.end, input.maxDays);
+  const startMs = input.start * 1000;
+  const endMs = input.end * 1000;
   const scannedDates: string[] = [];
   const hits: Array<{ entry: DashcamIndexEntry; date: string; at: number }> = [];
   const fingerprints = new Set<string>();
 
+  const consumeEntry = (entry: DashcamIndexEntry, date: string): void => {
+    if (entry.k !== input.sessionKey) return;
+    if (!input.fingerprints.has(entry.u)) return;
+    const at = entryEpochMillis(entry);
+    if (at < startMs || at >= endMs) return;
+    fingerprints.add(entry.u);
+    hits.push({ entry, date, at });
+  };
+
   for (const date of dates) {
-    const day = await readIndexDay(input.dir, date);
-    if (!day.exists) continue;
-    scannedDates.push(date);
-    for (const entry of day.entries) {
-      if (entry.k !== input.sessionKey) continue;
-      if (!input.fingerprints.has(entry.u)) continue;
-      const at = entryEpochMillis(entry);
-      if (at < input.start * 1000 || at >= input.end * 1000) continue;
-      fingerprints.add(entry.u);
-      hits.push({ entry, date, at });
-    }
+    const exists = await visitIndexDay(input.dir, date, {
+      ...(input.streamThresholdBytes === undefined
+        ? {}
+        : { streamThresholdBytes: input.streamThresholdBytes }),
+      onEntry: (entry) => consumeEntry(entry, date),
+      onRawLine: (line) => {
+        // sessionKey 为 16 位小写十六进制，合法 JSON 中不会被转义；未包含则必不命中
+        if (!line.includes(input.sessionKey)) return;
+        const fpMatch = FAST_FP_PATTERN.exec(line);
+        if (fpMatch?.[1] !== undefined && !input.fingerprints.has(fpMatch[1])) return;
+        const parsed = parseIndexLine(line);
+        if (parsed !== null) consumeEntry(parsed, date);
+      },
+    });
+    if (exists) scannedDates.push(date);
   }
 
   hits.sort((a, b) => (a.at - b.at) || (a.entry.t < b.entry.t ? -1 : a.entry.t > b.entry.t ? 1 : 0));
   const total = hits.length;
-  const kept = total > MAX_THREAD_TURNS ? hits.slice(total - MAX_THREAD_TURNS) : hits;
-
-  const turns: DashcamThreadTurn[] = kept.map(({ entry, date, at }, position) => {
-    const previous = position === 0 ? undefined : kept[position - 1];
+  // 全局序号与 prev 必须在切片前算：翻页后页内序号会漂移，prev 也会断链。
+  const ordered = hits.map((hit, position) => ({ ...hit, index: position + 1 }));
+  const allTurns: DashcamThreadTurn[] = ordered.map(({ entry, date, at, index }, position) => {
+    const previous = position === 0 ? undefined : ordered[position - 1];
     return {
-      index: position + 1,
+      index,
       sessionKey: input.sessionKey,
       fingerprint: entry.u,
       date,
@@ -646,5 +1002,30 @@ export async function scanThread(input: ThreadScanInput): Promise<ThreadScanResu
     };
   });
 
-  return { turns, fingerprints: [...fingerprints], total, truncated: total > kept.length, scannedDates };
+  const before = input.before;
+  const eligible =
+    before === undefined
+      ? ordered
+      : ordered.filter(
+          ({ at, entry }) =>
+            at < before.at || (at === before.at && entry.t < before.traceId),
+        );
+  const kept = eligible.slice(Math.max(0, eligible.length - MAX_THREAD_TURNS));
+  const keptIndexes = new Set(kept.map((hit) => hit.index));
+  const turns = allTurns.filter((turn) => keptIndexes.has(turn.index));
+  const first = kept[0];
+  const last = kept.at(-1);
+  const hasOlder = eligible.length > kept.length;
+
+  return {
+    turns,
+    fingerprints: [...fingerprints],
+    total,
+    truncated: hasOlder,
+    hasOlder,
+    ...(first === undefined ? {} : { nextCursor: `${first.at}:${first.entry.t}` }),
+    rangeStart: first?.index ?? 0,
+    rangeEnd: last?.index ?? 0,
+    scannedDates,
+  };
 }

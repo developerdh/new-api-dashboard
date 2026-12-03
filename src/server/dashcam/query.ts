@@ -169,6 +169,12 @@ export function parseDetailQuery(searchParams: URLSearchParams): DetailQuery {
   return { userId, date, ...(fp === "" ? {} : { fp }), ...(prev === undefined ? {} : { prev }) };
 }
 
+/** 线程分页游标：轮次起始毫秒 + traceId，按时间倒退取更早一页。 */
+export interface ThreadCursor {
+  at: number;
+  traceId: string;
+}
+
 export interface ThreadQuery {
   userId: number;
   /** 会话键哈希（16 位小写十六进制） */
@@ -177,6 +183,24 @@ export interface ThreadQuery {
   end: number;
   /** 指定单个自然日（东八区）；给了就覆盖 start/end，与列表接口口径一致 */
   date?: string;
+  /** 向前分页游标；缺省表示取最近一页 */
+  before?: ThreadCursor;
+}
+
+export function parseThreadCursor(raw: string | null): ThreadCursor | undefined {
+  if (raw === null || raw.trim() === "") return undefined;
+  const text = raw.trim();
+  const match = /^(\d{1,16}):(.+)$/.exec(text);
+  const at = match === null ? Number.NaN : Number(match[1]);
+  const traceId = match?.[2] ?? "";
+  if (
+    !Number.isSafeInteger(at) ||
+    at < 0 ||
+    !TRACE_PATTERN.test(traceId)
+  ) {
+    invalid("before", "before 游标格式非法");
+  }
+  return { at, traceId };
 }
 
 export function parseThreadQuery(rawSessionKey: string, searchParams: URLSearchParams): ThreadQuery {
@@ -199,5 +223,8 @@ export function parseThreadQuery(rawSessionKey: string, searchParams: URLSearchP
     start: window.start,
     end: window.end,
     ...(window.date === undefined ? {} : { date: window.date }),
+    ...(searchParams.get("before") === null
+      ? {}
+      : { before: parseThreadCursor(searchParams.get("before")) }),
   };
 }
