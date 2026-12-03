@@ -95,7 +95,13 @@
 | testid | 元素 | 用途 | 关联用例 |
 |---|---|---|---|
 | `thread-dialog` | 线程抽屉容器（含标题「会话线程 N 轮」与全文） | 断言打开与轮数（文本「N 轮」） | T6 |
+| `thread-tab-conversation` / `thread-tab-user-inputs` | 「完整对话」/「用户输入」标签 | 切换视图并断言默认视图 | 暂无（预留） |
+| `thread-input-query` | 用户输入搜索框（仅「用户输入」视图） | 过滤用户内容 | 暂无（预留） |
+| `thread-user-input-item`（多个） | 用户内容条目 | 断言去重结果与「末轮新增 / 上下文回放」标识 | 暂无（预留） |
 | `thread-turn`（多个，带 `data-turn="序号"`） | 轮次卡片 | 轮次计数、指定轮展开状态：`getByTestId('thread-turn')` + `[data-turn="2"]` | T6 |
+| `thread-turns-range` | 加载进度条（总轮数与已加载范围） | 断言分页范围显示 | 暂无（预留） |
+| `thread-load-older` | 列表底部「加载更早」按钮 | 触发向前分页 | 暂无（预留） |
+| `thread-back-latest` | 「回到最新」按钮（非首屏时） | 重置分页回到最近一页 | 暂无（预留） |
 | `thread-close` | 关闭按钮 | 关闭抽屉 | T6 |
 
 ## 维护规则

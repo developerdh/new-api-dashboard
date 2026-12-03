@@ -223,7 +223,7 @@ export function SessionsClient({ userId }: { userId: string }) {
       <>
         {partial ? (
           <p className="mb-2 shrink-0 rounded-lg border border-dashed border-warning/50 bg-warning/10 px-3 py-1.5 text-[11px]">
-            所选范围内请求过多，会话统计只覆盖了最近一部分（总数可能偏少）。建议用「按日期」收窄。
+            所选范围内会话过多，仅展示了最近一部分会话（总会话数可能偏少）。建议用「按日期」收窄。
           </p>
         ) : null}
 

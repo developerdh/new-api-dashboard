@@ -135,9 +135,17 @@ test("T6 线程抽屉（按会话视图 · 2 轮聚合 + 增量标记）", async
   const thread = page.getByTestId("thread-dialog");
   await expect(thread).toBeVisible({ timeout: 15_000 });
   await expect(thread).toContainText("会话线程");
+  await expect(thread.getByTestId("thread-tab-conversation")).toHaveAttribute("aria-selected", "true");
   const turns = thread.getByTestId("thread-turn");
   await expect(turns).toHaveCount(2);
+  await expect(turns.nth(0)).toHaveAttribute("data-turn", "2");
+  await expect(turns.nth(1)).toHaveAttribute("data-turn", "1");
+  await expect(turns.nth(0).locator("button").first()).toHaveAttribute("aria-expanded", "true");
   await expect(thread).toContainText("本轮新增");
+  await thread.getByTestId("thread-tab-user-inputs").click();
+  await expect(thread.getByTestId("thread-input-query")).toBeVisible();
+  await thread.getByTestId("thread-tab-conversation").click();
+  await expect(turns).toHaveCount(2);
   await thread.getByTestId("thread-close").click();
   await expect(thread).toBeHidden();
 });

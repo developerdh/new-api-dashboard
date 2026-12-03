@@ -8,11 +8,13 @@ import {
   formatDate,
   formatDateRange,
   formatDateTime,
+  formatDateTimeIso,
   formatDateTimeSecond,
   formatDelta,
   formatNumber,
   formatPercent,
   formatQuota,
+  formatTokenExport,
   toDateInputValue,
 } from "@/lib/format";
 
@@ -33,6 +35,14 @@ describe("数字格式化", () => {
     expect(formatDelta(12.34)).toBe("+12.3%");
     expect(formatDelta(-5)).toBe("-5.0%");
     expect(formatDelta(Number.NaN)).toBe("—");
+  });
+
+  it("Token 导出：< 0.1M 千分位原值，≥ 0.1M 换 M 单位", () => {
+    expect(formatTokenExport(99_999)).toBe("99,999");
+    expect(formatTokenExport(100_000)).toBe("0.1M");
+    expect(formatTokenExport(12_345_678)).toBe("12.3M");
+    expect(formatTokenExport(0)).toBe("0");
+    expect(formatTokenExport(Number.NaN)).toBe("—");
   });
 });
 
@@ -57,6 +67,12 @@ describe("日期格式化（Asia/Shanghai）", () => {
     expect(formatDateTimeSecond(T_DAY + 62)).toBe("2026/11/10 00:01:02");
     expect(toDateInputValue(T_DAY)).toBe("2026-11-10");
     expect(formatDate(Number.NaN)).toBe("—");
+  });
+
+  it("ISO 风格日期时间（导出用，连字符）", () => {
+    expect(formatDateTimeIso(T_DAY)).toBe("2026-11-10 00:00");
+    expect(formatDateTimeIso(T_DAY + 3_661)).toBe("2026-11-10 01:01");
+    expect(formatDateTimeIso(Number.NaN)).toBe("—");
   });
 
   it("字节数按 1024 进制格式化", () => {

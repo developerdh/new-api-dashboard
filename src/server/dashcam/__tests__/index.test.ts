@@ -15,6 +15,7 @@ import {
   scanSessions,
   scanThread,
 } from "@/server/dashcam/index";
+import { parseThreadCursor } from "@/server/dashcam/query";
 import type { DashcamSessionRow } from "@/server/dashcam/types";
 
 const FP_A = "dbbbf1891a47";
@@ -278,10 +279,11 @@ describe("h 字段 harness 解码（08 会话聚合）", () => {
 });
 
 describe("会话聚合", () => {
-  it("同指纹同会话键合并，缺键的请求独立成行", () => {
+  it("同用户不同指纹共用会话键合并，缺键的请求独立成行，且不依赖输入顺序", () => {
     const rows: DashcamSessionRow[] = [
-      { traceId: T2, fp: FP_A, date: "2026-11-13", sessionKey: S1, startedAtEpoch: 200, model: "gpt-4o" },
+      // 故意不按倒序输入，验证 last / firstEpoch / lastEpoch 按真实时间选取
       { traceId: T1, fp: FP_A, date: "2026-11-13", sessionKey: S1, startedAtEpoch: 100, model: "gpt-4o-mini" },
+      { traceId: T2, fp: FP_B, date: "2026-11-13", sessionKey: S1, startedAtEpoch: 200, model: "gpt-4o" },
       { traceId: T3, fp: FP_B, date: "2026-11-13", model: "gemini", startedAtEpoch: 150 },
     ].map((item) => ({
       path: "/v1/chat/completions",
@@ -306,13 +308,15 @@ describe("会话聚合", () => {
 
     const merged = groups.find((group) => group.sessionKey === S1);
     expect(merged?.requestCount).toBe(2);
-    expect(merged?.last.traceId).toBe(T2); // 输入已按倒序，首条即最新
+    expect(merged?.last.traceId).toBe(T2);
+    expect(merged?.last.fp).toBe(FP_B);
     expect(merged?.models.sort()).toEqual(["gpt-4o", "gpt-4o-mini"]);
     expect(merged?.firstEpoch).toBe(100);
+    expect(merged?.lastEpoch).toBe(200);
 
     const single = groups.find((group) => group.sessionKey === undefined);
     expect(single?.requestCount).toBe(1);
-    expect(single?.fingerprint).toBe(FP_B);
+    expect(single?.last.fp).toBe(FP_B);
   });
 
   it("scanConversations 全量分组后切片，能给出准确的会话总数", async () => {
@@ -328,9 +332,257 @@ describe("会话聚合", () => {
     expect(result.conversations).toHaveLength(1);
     expect(result.conversations[0]?.requestCount).toBe(2);
     expect(result.conversations[0]?.last.traceId).toBe(T2);
+    expect(result.conversations[0]?.matchedCount).toBeUndefined();
     expect(result.total).toBe(1);
     expect(result.hasMore).toBe(false);
     expect(result.partial).toBe(false);
+  });
+
+  it("多指纹共用同一 sessionKey 时，列表与线程轮次严格一致（1A）", async () => {
+    const lines = [
+      entry(T1, FP_A, "2026-11-13T09:00:00+08:00", { k: S1 }),
+      entry(T2, FP_B, "2026-11-13T10:00:00+08:00", { k: S1 }),
+      entry(T3, FP_A, "2026-11-13T11:00:00+08:00", { k: S1 }),
+    ];
+    await writeFile(join(dir, "index", "2026-11-13.ndjson"), lines.join("\n") + "\n", "utf8");
+    clearCache();
+
+    const userFps = new Set([FP_A, FP_B]);
+    const list = await scanConversations({
+      dir,
+      start: START,
+      end: END,
+      maxDays: 31,
+      fingerprints: userFps,
+      knownFingerprints: userFps,
+      limit: 10,
+    });
+    const thread = await scanThread({
+      dir,
+      sessionKey: S1,
+      fingerprints: userFps,
+      start: START,
+      end: END,
+      maxDays: 31,
+    });
+
+    expect(list.conversations).toHaveLength(1);
+    expect(list.conversations[0]?.requestCount).toBe(3);
+    expect(list.conversations[0]?.requestCount).toBe(thread.total);
+    expect(list.conversations[0]?.last.traceId).toBe(T3);
+  });
+
+  it("开启筛选时（2A）：只筛出命中会话，轮次仍等于窗口内完整轮次并记录 matchedCount", async () => {
+    // beforeEach 中 S1 有 2 轮：T1（200 非流式）与 T2（503 流式）；再补一条无失败会话 S2 与未聚合成功请求
+    const lines = [
+      entry(T1, FP_A, "2026-11-13T09:00:00+08:00", { k: S1, s: 200, st: false }),
+      entry(T2, FP_A, "2026-11-13T10:00:00+08:00", { k: S1, s: 503, st: true }),
+      entry(T3, FP_A, "2026-11-13T10:30:00+08:00", { k: S2, s: 200, st: false }),
+      entry(T4, FP_A, "2026-11-13T11:00:00+08:00", { s: 200, st: false }),
+    ];
+    await writeFile(join(dir, "index", "2026-11-13.ndjson"), lines.join("\n") + "\n", "utf8");
+    clearCache();
+
+    const failedList = await scanConversations({
+      dir,
+      start: START,
+      end: END,
+      maxDays: 31,
+      fingerprints: new Set([FP_A]),
+      knownFingerprints: new Set([FP_A]),
+      failedOnly: true,
+      limit: 10,
+    });
+    const thread = await scanThread({
+      dir,
+      sessionKey: S1,
+      fingerprints: new Set([FP_A]),
+      start: START,
+      end: END,
+      maxDays: 31,
+    });
+
+    expect(failedList.total).toBe(1);
+    expect(failedList.conversations[0]?.sessionKey).toBe(S1);
+    // 完整轮次 = 2（与线程 total 一致），命中失败轮次 = 1
+    expect(failedList.conversations[0]?.requestCount).toBe(thread.total);
+    expect(failedList.conversations[0]?.requestCount).toBe(2);
+    expect(failedList.conversations[0]?.matchedCount).toBe(1);
+    expect(failedList.conversations[0]?.failedCount).toBe(1);
+  });
+
+  it("触及分组上限时置 partial，但已入组会话跨天更早轮次仍会累全", async () => {
+    const day1Start = Math.floor(Date.parse("2026-11-12T00:00:00+08:00") / 1000);
+    // 11-13（较新）：S1 先入组，触及 maxGroups=1；
+    // 11-12（更早）：S2 应被挡住并置 partial，但 S1 的 2 条更早轮次仍必须累进 S1
+    await writeFile(
+      join(dir, "index", "2026-11-13.ndjson"),
+      [entry(T3, FP_A, "2026-11-13T10:00:00+08:00", { k: S1 })].join("\n") + "\n",
+      "utf8",
+    );
+    await writeFile(
+      join(dir, "index", "2026-11-12.ndjson"),
+      [
+        entry(T1, FP_A, "2026-11-12T09:00:00+08:00", { k: S1 }),
+        entry(T2, FP_A, "2026-11-12T10:00:00+08:00", { k: S1 }),
+        entry(T4, FP_A, "2026-11-12T11:00:00+08:00", { k: S2 }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    clearCache();
+
+    const list = await scanConversations({
+      dir,
+      start: day1Start,
+      end: END,
+      maxDays: 31,
+      fingerprints: new Set([FP_A]),
+      knownFingerprints: new Set([FP_A]),
+      limit: 10,
+      maxGroups: 1,
+    });
+    const thread = await scanThread({
+      dir,
+      sessionKey: S1,
+      fingerprints: new Set([FP_A]),
+      start: day1Start,
+      end: END,
+      maxDays: 31,
+    });
+
+    expect(list.partial).toBe(true);
+    expect(list.total).toBe(1);
+    expect(list.conversations[0]?.sessionKey).toBe(S1);
+    expect(list.conversations[0]?.requestCount).toBe(3);
+    expect(list.conversations[0]?.requestCount).toBe(thread.total);
+  });
+
+  it("开启筛选触顶时优先淘汰零命中组：腾位成功则不置 partial", async () => {
+    // 索引日期倒序扫描、同日内按行序消费：S2（零命中）先入组，S1 入组后触顶，
+    // S3 到来时淘汰 S2 腾位 —— S1/S3 都在且不置 partial。
+    const S3 = "0123456789abcde0";
+    await writeFile(
+      join(dir, "index", "2026-11-13.ndjson"),
+      [
+        entry(T4, FP_A, "2026-11-13T08:00:00+08:00", { k: S2 }),
+        entry(T1, FP_A, "2026-11-13T09:00:00+08:00", { k: S1, s: 503 }),
+        entry(T2, FP_A, "2026-11-13T10:00:00+08:00", { k: S1, s: 503 }),
+        entry(T3, FP_A, "2026-11-13T11:00:00+08:00", { k: S3, s: 503 }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    clearCache();
+
+    const list = await scanConversations({
+      dir,
+      start: START,
+      end: END,
+      maxDays: 31,
+      fingerprints: new Set([FP_A]),
+      knownFingerprints: new Set([FP_A]),
+      limit: 10,
+      maxGroups: 2,
+      failedOnly: true,
+    });
+
+    // S2 被淘汰（零命中本就不进结果），S1/S3 都在且未误报 partial
+    expect(list.partial).toBe(false);
+    expect(list.total).toBe(2);
+    expect(list.conversations.map((row) => row.sessionKey).sort()).toEqual([S1, S3].sort());
+    const s1 = list.conversations.find((row) => row.sessionKey === S1);
+    expect(s1?.requestCount).toBe(2);
+    expect(s1?.matchedCount).toBe(2);
+  });
+
+  it("大文件走流式预筛路径时，结果与缓存路径完全一致（含坏行、半行与未知指纹）", async () => {
+    const unknownFp = "cccccccccccc";
+    const lines = [
+      entry(T1, FP_A, "2026-11-13T09:00:00+08:00", { k: S1 }),
+      entry(T2, FP_A, "2026-11-13T10:00:00+08:00", { k: S1, s: 503 }),
+      entry(T3, FP_B, "2026-11-13T11:00:00+08:00", { k: S2 }),
+      entry(T4, unknownFp, "2026-11-13T11:30:00+08:00", { k: S2 }),
+      "{broken json",
+      // 末尾不带换行的半行应丢弃
+      '{"t":"33333333333333333333333333333333","u":"' + FP_A + '","d":"2026-11-13T12:00:00+08:00"',
+    ];
+    await writeFile(join(dir, "index", "2026-11-13.ndjson"), lines.join("\n"), "utf8");
+    clearCache();
+
+    const streamedList = await scanConversations({
+      dir,
+      start: START,
+      end: END,
+      maxDays: 31,
+      fingerprints: new Set([FP_A]),
+      knownFingerprints: new Set([FP_A, FP_B]),
+      limit: 10,
+      streamThresholdBytes: 0,
+    });
+    const streamedThread = await scanThread({
+      dir,
+      sessionKey: S1,
+      fingerprints: new Set([FP_A]),
+      start: START,
+      end: END,
+      maxDays: 31,
+      streamThresholdBytes: 0,
+    });
+
+    expect(streamedList.conversations).toHaveLength(1);
+    expect(streamedList.conversations[0]?.requestCount).toBe(2);
+    expect(streamedList.conversations[0]?.requestCount).toBe(streamedThread.total);
+    expect(streamedList.unmatched).toBe(1);
+    expect(streamedThread.turns.map((turn) => turn.traceId)).toEqual([T1, T2]);
+  });
+
+  it("scanThread before 游标分页：页间不重不漏，游标可推进到 hasOlder=false", async () => {
+    // 205 轮 > MAX_THREAD_TURNS(200)：首屏保留最近 200 轮，向前翻页取到更早 5 轮
+    const totalTurns = 205;
+    const lines: string[] = [];
+    for (let i = 0; i < totalTurns; i += 1) {
+      const trace = String(i + 1).padStart(32, "0");
+      const minute = String(Math.floor(i / 60)).padStart(2, "0");
+      const second = String(i % 60).padStart(2, "0");
+      lines.push(entry(trace, FP_A, `2026-11-13T09:${minute}:${second}+08:00`, { k: S1 }));
+    }
+    await writeFile(join(dir, "index", "2026-11-13.ndjson"), lines.join("\n") + "\n", "utf8");
+    clearCache();
+
+    const base = {
+      dir,
+      sessionKey: S1,
+      fingerprints: new Set([FP_A]),
+      start: START,
+      end: END,
+      maxDays: 31,
+    };
+    const page1 = await scanThread(base);
+    expect(page1.total).toBe(totalTurns);
+    expect(page1.turns).toHaveLength(200);
+    expect(page1.truncated).toBe(true);
+    expect(page1.hasOlder).toBe(true);
+    expect(page1.rangeStart).toBe(6);
+    expect(page1.rangeEnd).toBe(totalTurns);
+    expect(page1.nextCursor).toBeDefined();
+
+    const cursor = parseThreadCursor(page1.nextCursor ?? null);
+    expect(cursor).toBeDefined();
+    const page2 = await scanThread({ ...base, before: cursor });
+    expect(page2.total).toBe(totalTurns);
+    expect(page2.turns).toHaveLength(5);
+    expect(page2.hasOlder).toBe(false);
+    expect(page2.rangeStart).toBe(1);
+    expect(page2.rangeEnd).toBe(5);
+
+    // 两页拼起来恰好覆盖全序号 1..205：不重不漏
+    const merged = [...page1.turns, ...page2.turns];
+    expect(merged.map((turn) => turn.index).sort((a, b) => a - b)).toEqual(
+      Array.from({ length: totalTurns }, (_, i) => i + 1),
+    );
+    expect(new Set(merged.map((turn) => `${turn.date}:${turn.traceId}`)).size).toBe(totalTurns);
+    // 首屏最早已加载到全局第 6 轮，翻页后接上第 5 轮
+    expect(page1.turns[0]?.index).toBe(6);
+    expect(page2.turns.at(-1)?.index).toBe(5);
   });
 
   it("scanConversations 用 offset 翻页：第二页为空而不是重复第一页", async () => {
@@ -381,6 +633,37 @@ describe("scanThread", () => {
     expect(thread.total).toBe(2);
     expect(thread.truncated).toBe(false);
     expect(thread.fingerprints).toEqual([FP_A]);
+  });
+
+  it("超过单页上限时用全局序号与游标向前分页", async () => {
+    const trace = (i: number): string => i.toString(16).padStart(32, "0");
+    const at = (i: number): number => Date.parse("2026-11-13T00:00:00+08:00") + i * 1000;
+    const lines = Array.from({ length: 205 }, (_, i) =>
+      entry(trace(i), FP_A, new Date(at(i)).toISOString(), { k: S1 }),
+    );
+    await writeFile(join(dir, "index", "2026-11-13.ndjson"), lines.join("\n") + "\n", "utf8");
+
+    const first = await scanThread(base());
+    expect(first.total).toBe(205);
+    expect(first.turns).toHaveLength(200);
+    expect(first.rangeStart).toBe(6);
+    expect(first.rangeEnd).toBe(205);
+    expect(first.turns[0]?.index).toBe(6);
+    expect(first.turns.at(-1)?.index).toBe(205);
+    expect(first.turns[0]?.prev).toEqual({ traceId: trace(4), date: "2026-11-13" });
+    expect(first.hasOlder).toBe(true);
+    expect(first.truncated).toBe(true);
+    expect(first.nextCursor).toBe(`${at(5)}:${trace(5)}`);
+
+    const second = await scanThread({
+      ...base(),
+      before: { at: at(5), traceId: trace(5) },
+    });
+    expect(second.total).toBe(205);
+    expect(second.turns.map((turn) => turn.index)).toEqual([1, 2, 3, 4, 5]);
+    expect(second.hasOlder).toBe(false);
+    expect(second.truncated).toBe(false);
+    expect(second.turns.at(-1)?.prev).toEqual({ traceId: trace(3), date: "2026-11-13" });
   });
 
   it("会话键必须配合指纹，否则读不到别人的会话", async () => {

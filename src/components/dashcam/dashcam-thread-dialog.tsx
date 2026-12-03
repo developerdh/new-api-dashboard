@@ -14,7 +14,7 @@
  * - 与上一轮不连续（历史被裁剪 / 并发分支）时明确提示，而不是假装是同一串上下文。
  */
 import { ChevronRight, Loader2, Maximize2, Minimize2, RotateCw, X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import {
   blockMatches,
@@ -25,6 +25,8 @@ import {
 } from "@/components/dashcam/dashcam-message-filters";
 import { StatusBadge, Tag } from "@/components/dashcam/badges";
 import { MessageBlock } from "@/components/dashcam/message-block";
+import { mergeThreadPages, sortTurnsDescending } from "@/components/dashcam/thread-page";
+import { ThreadUserInputs } from "@/components/dashcam/thread-user-inputs";
 import { TokenPair } from "@/components/dashcam/token-pair";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -47,6 +49,37 @@ function SectionTitle({ children, aside }: { children: ReactNode; aside?: ReactN
       {aside}
     </div>
   );
+}
+
+/** 详情接口地址；线程正文与「用户输入」视图共用同一口径。 */
+function detailUrlOf(userId: string, turn: DashcamThreadTurn): string {
+  const params = new URLSearchParams({ date: turn.date, userId, fp: turn.fingerprint });
+  if (turn.prev !== null) {
+    params.set("prev", turn.prev.traceId);
+    params.set("prevDate", turn.prev.date);
+  }
+  return `/api/dashcam/sessions/${encodeURIComponent(turn.traceId)}?${params.toString()}`;
+}
+
+type ThreadView = "conversation" | "inputs";
+
+interface ThreadPageState {
+  key: string;
+  turns: DashcamThreadTurn[];
+  total: number;
+  hasOlder: boolean;
+  /** 本次请求实际使用的游标；决定 URL，不等于下一次可点的游标 */
+  cursor?: string;
+  /** 已完成合并的游标标记（"" 代表首屏无游标页）；仅由合并写入，与 cursor 职责分离 */
+  mergedCursor?: string;
+  /** 下一次「加载更早」使用的游标 */
+  nextCursor?: string;
+  rangeStart: number;
+  rangeEnd: number;
+}
+
+function emptyPage(key: string): ThreadPageState {
+  return { key, turns: [], total: 0, hasOlder: false, rangeStart: 0, rangeEnd: 0 };
 }
 
 /** 本轮输入的拆分：开头的系统提示 / 上一轮回答属于「回放」，其余是本轮真正新说的。 */
@@ -72,22 +105,22 @@ function DeltaHint({ detail, turn }: { detail: DashcamSessionDetail; turn: Dashc
     return (
       <p className="rounded-lg border border-dashed px-3 py-1.5 text-[11px] text-muted-foreground">
         {delta.reason === "prev_missing"
-          ? "上一轮请求正文已被清理（超出保留期或截断），这里展示完整上下文。"
-          : "上一轮请求正文无法解析，这里展示完整上下文。"}
+          ? "更早一轮请求正文已被清理（超出保留期或截断），这里展示完整上下文。"
+          : "更早一轮请求正文无法解析，这里展示完整上下文。"}
       </p>
     );
   }
   if (!delta.continuous) {
     return (
       <p className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-1.5 text-[11px] leading-5">
-        与上一轮<b>不连续</b>：上一轮 {delta.priorMessages} 项里只有 {delta.commonPrefix} 项出现在本轮
+        与更早一轮<b>不连续</b>：更早一轮 {delta.priorMessages} 项里只有 {delta.commonPrefix} 项出现在本轮
         请求中。常见原因是上下文超限被裁剪、并发分支，或客户端换了会话键 —— 此处按完整上下文展示。
       </p>
     );
   }
   return (
     <p className="text-[11px] text-muted-foreground">
-      接续上一轮 {delta.priorMessages} 项上下文 · 本轮新增{" "}
+      接续更早一轮 {delta.priorMessages} 项上下文 · 本轮新增{" "}
       <b className="text-foreground">{delta.news.length}</b> 项
     </p>
   );
@@ -98,24 +131,23 @@ function TurnBody({
   turn,
   filter,
   highlight,
+  onDetail,
 }: {
   userId: string;
   turn: DashcamThreadTurn;
   filter: BlockFilter;
   /** 已 trim 的关键词，仅用于命中高亮。 */
   highlight: string;
+  /** 末轮详情就绪时上抛，供「用户输入」视图复用，避免重复读正文。 */
+  onDetail?: (detail: DashcamSessionDetail) => void;
 }) {
   const [rawOpen, setRawOpen] = useState(false);
   const [replayOpen, setReplayOpen] = useState(false);
 
-  const params = new URLSearchParams({ date: turn.date, userId, fp: turn.fingerprint });
-  if (turn.prev !== null) {
-    params.set("prev", turn.prev.traceId);
-    params.set("prevDate", turn.prev.date);
-  }
-  const api = useApi<DashcamSessionDetail>(
-    `/api/dashcam/sessions/${encodeURIComponent(turn.traceId)}?${params.toString()}`,
-  );
+  const api = useApi<DashcamSessionDetail>(detailUrlOf(userId, turn));
+  useEffect(() => {
+    if (api.data !== undefined && onDetail !== undefined) onDetail(api.data);
+  }, [api.data, onDetail]);
 
   if (api.loading && api.data === undefined) {
     return (
@@ -275,6 +307,7 @@ function TurnCard({
   onToggle,
   filter,
   highlight,
+  onDetail,
   testId,
 }: {
   userId: string;
@@ -283,6 +316,7 @@ function TurnCard({
   onToggle: () => void;
   filter: BlockFilter;
   highlight: string;
+  onDetail?: (detail: DashcamSessionDetail) => void;
   /** e2e 定位用（tests/e2e/TESTIDS.md）；挂在轮次卡片根节点，data-turn 为轮次序号 */
   testId?: string;
 }) {
@@ -325,7 +359,9 @@ function TurnCard({
           />
         )}
       </button>
-      {open ? <TurnBody userId={userId} turn={turn} filter={filter} highlight={highlight} /> : null}
+      {open ? (
+        <TurnBody userId={userId} turn={turn} filter={filter} highlight={highlight} onDetail={onDetail} />
+      ) : null}
     </div>
   );
 }
@@ -404,13 +440,89 @@ export function DashcamThreadDialog({
     });
   };
 
-  const url =
+  // 视图与搜索词同样按会话键隔离；切换会话不会把上一会话的视图带过来。
+  const [viewState, setViewState] = useState<{ key: string; view: ThreadView }>({
+    key: "",
+    view: "conversation",
+  });
+  const view = viewState.key === activeKey ? viewState.view : "conversation";
+  const setView = (next: ThreadView): void => setViewState({ key: activeKey, view: next });
+  const [inputQueryState, setInputQueryState] = useState<{ key: string; value: string }>({
+    key: "",
+    value: "",
+  });
+  const inputQuery = inputQueryState.key === activeKey ? inputQueryState.value : "";
+
+  // 已加载轮次按会话键累加；cursor 是本次请求实际使用的游标，nextCursor 留给下一次点击。
+  const [pageState, setPageState] = useState<ThreadPageState>(emptyPage(""));
+  const page = pageState.key === activeKey ? pageState : emptyPage(activeKey);
+  const turns = page.turns;
+  const sortedTurns = useMemo(() => sortTurnsDescending(turns), [turns]);
+  const latestTurn = turns.length === 0 ? undefined : turns.reduce((a, b) => (b.index > a.index ? b : a));
+  const latestIndex = latestTurn?.index ?? 0;
+
+  const baseUrl =
     sessionKey === undefined
       ? null
       : `/api/dashcam/conversations/${sessionKey}?userId=${encodeURIComponent(userId)}&start=${start}&end=${end}`;
+  const url =
+    baseUrl === null || page.cursor === undefined
+      ? baseUrl
+      : `${baseUrl}&before=${encodeURIComponent(page.cursor)}`;
   const api = useApi<DashcamThread>(url);
-  const turns = api.data?.turns ?? [];
-  const lastIndex = turns.length === 0 ? 0 : (turns.at(-1)?.index ?? 0);
+
+  useEffect(() => {
+    if (api.data === undefined || url === null || api.dataUrl !== url) return;
+    if (sessionKey === undefined || api.data.sessionKey !== sessionKey) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 接口数据到达后收敛分页累加状态，非渲染期同步
+    setPageState((s) => {
+      const base = s.key === activeKey ? s : emptyPage(activeKey);
+      // 同一游标的数据已合并过（mergedCursor 只由合并写入；"" 代表首屏无游标页）：
+      // 避免 effect 重跑反复 prepend。cursor 会被 loadOlder 提前改写，不能兼任该标记。
+      if (base.mergedCursor === (page.cursor ?? "")) return s;
+      return {
+        key: activeKey,
+        turns: mergeThreadPages(base.turns, api.data?.turns ?? []),
+        total: api.data?.total ?? 0,
+        hasOlder: api.data?.hasOlder ?? false,
+        cursor: page.cursor,
+        mergedCursor: page.cursor ?? "",
+        ...(api.data?.nextCursor === undefined ? {} : { nextCursor: api.data.nextCursor }),
+        rangeStart: api.data?.rangeStart ?? 0,
+        rangeEnd: api.data?.rangeEnd ?? 0,
+      };
+    });
+  }, [api.data, api.dataUrl, url, activeKey, page.cursor, sessionKey]);
+
+  const loadOlder = (): void => {
+    if (page.nextCursor === undefined) return;
+    setPageState((s) => (s.key === activeKey ? { ...s, cursor: s.nextCursor } : s));
+  };
+  const backToLatest = (): void => setPageState(emptyPage(activeKey));
+
+  // 末轮详情：命中默认展开轮次上抛的缓存时不发请求；缓存缺失才补一次。
+  const detailCacheKey =
+    latestTurn === undefined ? "" : `${activeKey}:${latestTurn.date}:${latestTurn.traceId}`;
+  const [detailState, setDetailState] = useState<{
+    key: string;
+    detail: DashcamSessionDetail;
+  } | null>(null);
+  const cachedDetail = detailState?.key === detailCacheKey ? detailState.detail : undefined;
+  const handleLastDetail = useCallback(
+    (detail: DashcamSessionDetail) => setDetailState({ key: detailCacheKey, detail }),
+    [detailCacheKey],
+  );
+  const latestDetailUrl =
+    latestTurn === undefined ? null : detailUrlOf(userId, latestTurn);
+  const inputDetailApi = useApi<DashcamSessionDetail>(
+    view === "inputs" && cachedDetail === undefined ? latestDetailUrl : null,
+  );
+  const inputDetail =
+    cachedDetail ??
+    (inputDetailApi.dataUrl === latestDetailUrl ? inputDetailApi.data : undefined);
+
+  // 线程接口返回后标题与下方「共 N 轮」同源，避免缓存窗口新写入造成的轻微漂移。
+  const headerTotal = page.total > 0 ? page.total : conversation?.requestCount;
 
   return (
     <Dialog
@@ -435,7 +547,7 @@ export function DashcamThreadDialog({
               会话线程
               {conversation === null ? null : (
                 <span className="ml-2 text-xs font-normal text-muted-foreground">
-                  {conversation.requestCount} 轮
+                  {headerTotal} 轮
                 </span>
               )}
             </DialogTitle>
@@ -443,8 +555,6 @@ export function DashcamThreadDialog({
               {conversation === null ? null : (
                 <>
                   <span className="font-mono">{sessionKey ?? "—"}</span>
-                  <span>·</span>
-                  <span>指纹 {conversation.fingerprint}</span>
                   <span>·</span>
                   <span className="tabular-nums">
                     {formatDateTimeSecond(conversation.firstEpoch)} →{" "}
@@ -486,18 +596,65 @@ export function DashcamThreadDialog({
           </div>
         </div>
 
-        <div className="border-b px-5 py-1.5">
-          <MessageFilterBar
-            filter={filter}
-            queryInput={keywordInput}
-            onFilterChange={(patch) =>
-              mutateFilterState((base) => ({ filter: { ...base.filter, ...patch } }))
-            }
-            onQueryInputChange={(value) => mutateFilterState(() => ({ keywordInput: value }))}
-            onReset={resetFilters}
-            searchPlaceholder="在已展开的轮次中搜索"
-          />
+        <div className="flex gap-1 border-b px-5" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "conversation"}
+            data-testid="thread-tab-conversation"
+            onClick={() => setView("conversation")}
+            className={`px-3 py-2 text-xs transition-colors ${
+              view === "conversation"
+                ? "border-b-2 border-primary font-semibold text-foreground"
+                : "border-b-2 border-transparent text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            完整对话
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "inputs"}
+            data-testid="thread-tab-user-inputs"
+            onClick={() => setView("inputs")}
+            className={`px-3 py-2 text-xs transition-colors ${
+              view === "inputs"
+                ? "border-b-2 border-primary font-semibold text-foreground"
+                : "border-b-2 border-transparent text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            用户输入
+          </button>
         </div>
+
+        {view === "conversation" ? (
+          <div className="border-b px-5 py-1.5">
+            <MessageFilterBar
+              filter={filter}
+              queryInput={keywordInput}
+              onFilterChange={(patch) =>
+                mutateFilterState((base) => ({ filter: { ...base.filter, ...patch } }))
+              }
+              onQueryInputChange={(value) => mutateFilterState(() => ({ keywordInput: value }))}
+              onReset={resetFilters}
+              searchPlaceholder="在已展开的轮次中搜索"
+            />
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 border-b px-5 py-1.5">
+            <input
+              value={inputQuery}
+              onChange={(event) => setInputQueryState({ key: activeKey, value: event.target.value })}
+              placeholder="搜索用户输入"
+              aria-label="搜索用户输入"
+              data-testid="thread-input-query"
+              className="h-6 w-48 rounded-md border border-input bg-transparent px-2 text-[11px] outline-none focus-visible:border-ring"
+            />
+            <span className="rounded-md border px-1.5 py-0.5 text-[10px] text-muted-foreground">
+              仅末轮可见
+            </span>
+          </div>
+        )}
 
         <div className="flex-1 overflow-auto px-5 py-4">
           {api.loading && api.data === undefined ? (
@@ -505,7 +662,7 @@ export function DashcamThreadDialog({
               <Loader2 className="size-4 animate-spin" />
               正在定位会话轮次…
             </div>
-          ) : api.error !== undefined ? (
+          ) : api.error !== undefined && view === "conversation" ? (
             <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed px-4 py-6 text-sm">
               <p className="text-muted-foreground">{api.error.message}</p>
               <Button type="button" size="sm" variant="outline" onClick={api.refresh}>
@@ -517,28 +674,54 @@ export function DashcamThreadDialog({
             <p className="rounded-xl border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">
               所选区间内没有该会话的请求。
             </p>
-          ) : (
+          ) : view === "conversation" ? (
             <div className="flex flex-col gap-2">
-              {api.data?.truncated === true ? (
-                <p className="rounded-lg border border-dashed px-3 py-1.5 text-[11px] text-muted-foreground">
-                  该会话共 {api.data?.total ?? 0} 轮，只展示最近 {turns.length} 轮（上限保护）。
-                </p>
-              ) : null}
-              {turns.map((turn) => (
+              <div
+                data-testid="thread-turns-range"
+                className="flex items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-1.5 text-[11px] text-muted-foreground"
+              >
+                <span>
+                  共 {page.total} 轮 · 已加载 {page.rangeStart}–{page.rangeEnd}
+                </span>
+                {page.cursor === undefined ? null : (
+                  <button
+                    type="button"
+                    data-testid="thread-back-latest"
+                    className="text-primary hover:underline"
+                    onClick={backToLatest}
+                  >
+                    回到最新
+                  </button>
+                )}
+              </div>
+              {sortedTurns.map((turn) => (
                 <TurnCard
                   key={`${turn.date}-${turn.traceId}`}
                   testId="thread-turn"
                   userId={userId}
                   turn={turn}
-                  open={override[turn.index] ?? turn.index === lastIndex}
+                  open={override[turn.index] ?? turn.index === latestIndex}
                   filter={filter}
                   highlight={keywordInput.trim()}
+                  onDetail={turn.index === latestIndex ? handleLastDetail : undefined}
                   onToggle={() =>
-                    setOverride(turn.index, !(override[turn.index] ?? turn.index === lastIndex))
+                    setOverride(turn.index, !(override[turn.index] ?? turn.index === latestIndex))
                   }
                 />
               ))}
+              {page.hasOlder ? (
+                <button
+                  type="button"
+                  data-testid="thread-load-older"
+                  className="rounded-lg border border-dashed px-3 py-2 text-xs text-primary hover:bg-muted/40"
+                  onClick={loadOlder}
+                >
+                  加载更早
+                </button>
+              ) : null}
             </div>
+          ) : (
+            <ThreadUserInputs detail={inputDetail} query={inputQuery} />
           )}
         </div>
       </DialogContent>

@@ -151,17 +151,17 @@ export interface DashcamSessionRow {
   seg?: DashcamSegRef;
 }
 
-/** 会话级聚合行（`group=session` 时返回）。 */
+/** 会话级聚合行（`group=session` 时返回，同一用户下按 `sessionKey` 合并）。 */
 export interface DashcamConversationRow {
   /** 会话键哈希；缺省表示未聚合（单请求，各自成行） */
   sessionKey?: string;
-  /** 调用方指纹（同一会话内一致） */
-  fingerprint: string;
   /** 会话内最早 / 最晚请求时间（Unix 秒） */
   firstEpoch: number;
   lastEpoch: number;
-  /** 会话内请求数（轮次） */
+  /** 会话在时间窗内的完整请求数（轮次），与点开线程弹窗的 `total` 同口径 */
   requestCount: number;
+  /** 开启请求级筛选（形态 / 仅错误 / 模型等）时，该会话命中筛选的轮次数；无筛选时缺省 */
+  matchedCount?: number;
   /** 去重后的模型名 */
   models: string[];
   /** 失败请求数（status >= 400） */
@@ -214,12 +214,19 @@ export interface DashcamThread {
   sessionKey: string;
   /** 线程内出现的指纹（正常只有 1 个；多指纹说明会话键跨 key 复用） */
   fingerprints: string[];
-  /** 时间升序 */
+  /** 时间升序；每页最多 `MAX_THREAD_TURNS` 条 */
   turns: DashcamThreadTurn[];
-  /** 索引内命中的总请求数（可能大于 `turns.length`） */
+  /** 完整序列中的轮次总数（不受分页影响） */
   total: number;
-  /** 是否因上限只保留了最近一段 */
+  /** 本次响应是否触及单页上限 */
   truncated: boolean;
+  /** 是否仍有更早轮次可加载 */
+  hasOlder: boolean;
+  /** 继续向前翻页的游标，取当前页最早一轮；无更早轮次时缺省 */
+  nextCursor?: string;
+  /** 当前页在完整序列中的序号范围；空页为 0 */
+  rangeStart: number;
+  rangeEnd: number;
   scannedDates: string[];
 }
 
@@ -263,7 +270,7 @@ export interface DashcamSessionList {
   total: number | null;
   /** 总页数；`total` 为 null 时同样为 null。 */
   totalPages: number | null;
-  /** 聚合扫描是否因预算只覆盖了部分请求（此时 `total` 偏小）。 */
+  /** 聚合扫描是否因分组数上限只覆盖了部分会话（此时 `total` 偏小，但已展示会话的轮次仍完整）。 */
   partial?: boolean;
   /** 实际读过的索引日期（排障用）。 */
   scannedDates: string[];
