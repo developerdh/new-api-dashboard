@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -70,6 +72,52 @@ func TestExtractSessionKey(t *testing.T) {
 	}
 }
 
+func TestSessionKeyTail(t *testing.T) {
+	small := []byte("short-body")
+	if got := sessionKeyTail(small); len(got) != len(small) || string(got) != string(small) {
+		t.Fatalf("正文小于尾窗上限时应返回整段，得到 len=%d", len(got))
+	}
+
+	large := bytes.Repeat([]byte("x"), sessionKeyTailLimit+10)
+	copy(large[len(large)-4:], []byte("TAIL"))
+	got := sessionKeyTail(large)
+	if len(got) != sessionKeyTailLimit {
+		t.Fatalf("正文大于尾窗上限时应只返回末尾 %d B，得到 %d", sessionKeyTailLimit, len(got))
+	}
+	if string(got[len(got)-4:]) != "TAIL" {
+		t.Fatal("尾窗口内容不是正文末尾")
+	}
+}
+
+// bigResponsesBody 构造前窗只有填充、尾部才带真键的大请求；middleDecoy 放在
+// 两窗口之间，用于验证中间字节不参与提取。
+func bigResponsesBody(middleDecoy, key string) []byte {
+	var b bytes.Buffer
+	b.WriteString(`{"model":"m","input":[{"type":"input_text","text":"`)
+	b.Write(bytes.Repeat([]byte("a"), 300<<10))
+	b.WriteString(`"],"meta":"`)
+	b.WriteString(middleDecoy)
+	b.WriteString(`","pad":"`)
+	b.Write(bytes.Repeat([]byte("b"), 5<<20))
+	b.WriteString(`"}`)
+	if key != "" {
+		b.WriteString(`,"prompt_cache_key":"`)
+		b.WriteString(key)
+		b.WriteString(`"`)
+	}
+	b.WriteByte('}')
+	return b.Bytes()
+}
+
+func resolveWithTailFor(t *testing.T, headers http.Header, path string, body []byte) (string, string) {
+	t.Helper()
+	peek := body
+	if len(peek) > peekLimit {
+		peek = peek[:peekLimit]
+	}
+	return resolveSessionKeyWithTail(copyCandidateHeaders(headers), path, peek, sessionKeyTail(body))
+}
+
 func TestSessionKeyHash(t *testing.T) {
 	if got := sessionKeyHash(""); got != "" {
 		t.Fatalf("空键应返回空串，得到 %q", got)
@@ -84,6 +132,55 @@ func TestSessionKeyHash(t *testing.T) {
 	}
 	if sessionKeyHash("session-abd") == first {
 		t.Fatal("不同键不应产生相同哈希")
+	}
+}
+
+func TestSessionKeyTailHit(t *testing.T) {
+	const key = "tail-sess-001"
+	body := bigResponsesBody("", key)
+	h, got := resolveWithTailFor(t, http.Header{}, "/v1/responses", body)
+	if h != "" {
+		t.Fatalf("未识别客户端不应写 h，得到 %q", h)
+	}
+	if got != key {
+		t.Fatalf("尾部键应被提取，得到 %q，want %q", got, key)
+	}
+	sum := sha256.Sum256([]byte(key))
+	if want := hex.EncodeToString(sum[:8]); sessionKeyHash(got) != want {
+		t.Fatalf("哈希应为 sha256(键)[:16]：got %s want %s", sessionKeyHash(got), want)
+	}
+}
+
+func TestSessionKeyTailPriority(t *testing.T) {
+	body := bigResponsesBody("", "body-sess")
+	h, key := resolveWithTailFor(t, http.Header{"X-Deepseek-Harness-Session-Id": {"head-sess"}}, "/v1/responses", body)
+	if h != "dsh" || key != "head-sess" {
+		t.Fatalf("头键必须优先于尾部 body 键，得到 h=%q key=%q", h, key)
+	}
+
+	_, key = resolveWithTailFor(t, http.Header{}, "/v1/responses", bigResponsesBody("", ""))
+	if key != "" {
+		t.Fatalf("正文无会话键时不应写 k，得到 %q", key)
+	}
+
+	small := []byte(`{"model":"m","prompt_cache_key":"front-sess"}`)
+	_, key = resolveWithTailFor(t, http.Header{}, "/v1/responses", small)
+	if key != "front-sess" {
+		t.Fatalf("前窗命中行为不应变化，得到 %q", key)
+	}
+}
+
+func TestSessionKeyTailSkipsMiddle(t *testing.T) {
+	body := bigResponsesBody(`"prompt_cache_key":"middle-sess"`, "real-sess")
+	_, key := resolveWithTailFor(t, http.Header{}, "/v1/responses", body)
+	if key != "real-sess" {
+		t.Fatalf("两窗口之间的诱饵键不应被选中，得到 %q", key)
+	}
+
+	noTail := bigResponsesBody(`"prompt_cache_key":"middle-sess"`, "")
+	_, key = resolveWithTailFor(t, http.Header{}, "/v1/responses", noTail)
+	if key != "" {
+		t.Fatalf("尾部无真键且中间有诱饵时不应写 k，得到 %q", key)
 	}
 }
 

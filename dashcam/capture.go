@@ -84,6 +84,9 @@ var (
 	claudeSessionPattern = regexp.MustCompile(`\\?"session_id\\?"\s*:\s*\\?"([A-Za-z0-9._:-]{1,128})\\?"`)
 
 	peekLimit = 256 << 10
+	// 尾窗口仅用于前窗未命中时的 body 键兜底（08-design §16）。固定 64 KB，
+	// 与正文总大小解耦；不新增 env 配置面（§11.1）。
+	sessionKeyTailLimit = 64 << 10
 )
 
 // captureCounters 是采集侧四个计数的共享存储：handler 与 flush worker 各自递增，
@@ -439,7 +442,8 @@ func (s *sink) flush(rec *record) {
 	rec.isStream = streamPattern.Match(rec.peek)
 	// 会话键单点决策（08-design §4）：识别 harness → profile 候选序取键 →
 	// 未识别走通用回退（body 提取，路径门控）。
-	rec.harness, rec.sessionKey = resolveSessionKey(rec.headers, rec.path, rec.peek)
+	rec.harness, rec.sessionKey = resolveSessionKeyWithTail(
+		rec.headers, rec.path, rec.peek, sessionKeyTail(rec.reqBuf))
 
 	// token 用量：响应缓冲尾部窗口扫描（与旧"读 .tmp 尾部"同口径，数据源换成内存）。
 	usage := usageTail(rec.resBuf)
@@ -738,6 +742,45 @@ func resolveSessionKey(h candidateHeaders, path string, peek []byte) (harness, k
 		return "", extractSessionKey(path, peek)
 	}
 	return p.name, p.sessionKeyOf(h, peek)
+}
+
+// sessionKeyTail 返回 reqBuf 的尾部窗口，零拷贝；正文不足窗口时返回整段。
+func sessionKeyTail(reqBuf []byte) []byte {
+	if len(reqBuf) <= sessionKeyTailLimit {
+		return reqBuf
+	}
+	return reqBuf[len(reqBuf)-sessionKeyTailLimit:]
+}
+
+// bodyKeyFromTail 只在 body 候选上复用同一提取语义：识别到客户端时按候选序
+// 跳过头源；未识别时按协议路径回退。头键不参与尾窗。
+func bodyKeyFromTail(p *harnessProfile, path string, tail []byte) string {
+	if p != nil {
+		for _, src := range p.sessionKeys {
+			if src.header == "" && src.body != nil {
+				if v := src.body(tail); v != "" {
+					return v
+				}
+			}
+		}
+		return ""
+	}
+	return extractSessionKey(path, tail)
+}
+
+// resolveSessionKeyWithTail 保留 resolveSessionKey 的完整语义（头键优先、前窗
+// 命中即返回）；仅当前窗无键且尾部窗口严格小于前窗时，对尾部再跑一次 body
+// 类提取。尾部窗口不重复扫头，也不触及两窗口之间的字节。
+func resolveSessionKeyWithTail(h candidateHeaders, path string, peek, tail []byte) (harness, key string) {
+	harness, key = resolveSessionKey(h, path, peek)
+	if key != "" || len(tail) == 0 || len(tail) >= len(peek) {
+		return harness, key
+	}
+	p := detectHarness(h, peek)
+	if v := bodyKeyFromTail(p, path, tail); v != "" {
+		return harness, v
+	}
+	return harness, key
 }
 
 // extractSessionKey 按协议取会话标识；取不到就返回空串（看板按请求级展示）。
