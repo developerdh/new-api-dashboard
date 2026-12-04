@@ -71,3 +71,4 @@ tests/load/dummy-upstream-linux
 
 # OpenSpec 变更工件（本地规划用，不入库）
 openspec/
+/dashcam/*.exe
