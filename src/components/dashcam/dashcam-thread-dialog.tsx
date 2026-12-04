@@ -556,6 +556,20 @@ export function DashcamThreadDialog({
                 <>
                   <span className="font-mono">{sessionKey ?? "—"}</span>
                   <span>·</span>
+                  <span className="max-w-40 truncate" title={conversation.last.path}>
+                    {conversation.last.path}
+                  </span>
+                  <span>·</span>
+                  <span>{conversation.last.protocol}</span>
+                  {conversation.last.harness === undefined ? null : (
+                    <>
+                      <span>·</span>
+                      <Tag title={`客户端 harness：${conversation.last.harness}（采集侧识别）`}>
+                        {conversation.last.harness}
+                      </Tag>
+                    </>
+                  )}
+                  <span>·</span>
                   <span className="tabular-nums">
                     {formatDateTimeSecond(conversation.firstEpoch)} →{" "}
                     {formatDateTimeSecond(conversation.lastEpoch)}
