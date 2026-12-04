@@ -351,6 +351,9 @@ export function DashcamDetailDialog({
                   value={`${row.gzip.request || row.gzip.response ? "gzip" : "无"} · tr=${(row.requestTruncated ? 1 : 0) + (row.responseTruncated ? 2 : 0) + (row.clientAborted ? 4 : 0) + (row.clientEosClosed ? 8 : 0)}`}
                 />
                 <MetaItem label="协议" value={row.protocol} />
+                {row.harness === undefined ? null : (
+                  <MetaItem label="harness" value={row.harness} />
+                )}
                 <MetaItem label="客户端 IP" value={row.ip ?? "—"} />
               </div>
             ) : null}
