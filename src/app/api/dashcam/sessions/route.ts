@@ -111,8 +111,7 @@ export async function GET(request: Request): Promise<Response> {
 
     if (grouped) {
       const result = await scanConversations(scanInput);
-      // 聚合行不带 token：会话累计需读全部正文（成本随轮次线性走），
-      // 「最近一轮」的口径又容易误导；token 在线程/详情按需展示。
+      // 聚合行 token 直接取索引字段累加，不读正文；旧数据缺字段时保持缺省。
       const data: DashcamSessionList = {
         available: true,
         grouped: true,

@@ -170,6 +170,13 @@ export interface DashcamConversationRow {
   truncatedCount: number;
   totalRequestBytes: number;
   totalResponseBytes: number;
+  /**
+   * 会话内 token 累计（窗口内全部轮次，不受请求级筛选影响）；
+   * 直接取索引的 pt/ct/cc/cw，不读正文。字段缺失表示无轮次提供该值。
+   */
+  usage?: DashcamUsage;
+  /** 有几轮带 token 数据（用于提示累计覆盖度） */
+  usageTurns?: number;
   /** 会话内最新一条请求（未聚合时即该请求本身，用于打开详情 / 线程锚点） */
   last: DashcamSessionRow;
 }

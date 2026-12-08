@@ -33,6 +33,7 @@ New API 自身不保存请求的提示词与模型返回，看板无法做内容
 | 看板读取侧（列表 / 详情 / 归一化） | 已实现 | `src/server/dashcam/`、`src/app/api/dashcam/` |
 | 会话聚合、线程增量、独立列表页 | 已实现 | `src/server/dashcam/thread.ts`、`src/app/(console)/users/[id]/sessions/` |
 | token 用量展示（索引优先 + 读时水合兜底） | 已实现（2026-11-14） | `src/server/dashcam/usage.ts`、`src/components/dashcam/token-pair.tsx` |
+| 会话累计 token（线程抽屉头部） | 已实现（2026-12-04） | `src/server/dashcam/index.ts`、`src/components/dashcam/dashcam-thread-dialog.tsx` |
 | 用户详情「会话」区块 | 已实现 | `src/app/(console)/users/[id]/dashcam-*.tsx` |
 | 过期数据清理（clean-dashcam.sh，D-P1） | 已实现（2026-11-14） | `dashcam/clean-dashcam.sh`、[03-deployment.md](03-deployment.md) §7 |
 | 落盘异步化 + 资源围栏（D-P3） | 已实现（2026-11-14） | `dashcam/capture.go`（sink/worker/预算）、`dashcam/main.go`（healthz/背板） |
