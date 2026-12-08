@@ -41,6 +41,23 @@ import type {
 /** 每页条数选项：与 `DASHCAM_MAX_PAGE_SIZE` 对齐。 */
 const PAGE_SIZES = [20, 50, 100] as const;
 
+/** 比较查询串（忽略 page/limit），用于识别「只翻页/改每页条数」的请求切换。 */
+function sameQueryExceptPaging(previous: string | null, next: string): boolean {
+  if (previous === null) return false;
+  const read = (url: string): URLSearchParams | null => {
+    const index = url.indexOf("?");
+    if (index === -1) return null;
+    const params = new URLSearchParams(url.slice(index + 1));
+    params.delete("page");
+    params.delete("limit");
+    params.sort();
+    return params;
+  };
+  const a = read(previous);
+  const b = read(next);
+  return a !== null && b !== null && a.toString() === b.toString();
+}
+
 function Notice({ children }: { children: ReactNode }) {
   return (
     <p className="rounded-xl border border-dashed border-border bg-muted/30 px-4 py-8 text-center text-sm text-muted-foreground">
@@ -94,8 +111,13 @@ export function DashcamSessions({
   // 此时把口径视为未匹配，让内容区立即落到加载骨架——否则旧表格一直挂着，
   // 看起来像「点了没反应」，直到响应到达才突然跳变（切到空日期时尤其明显）。
   const switching = api.loading && api.dataUrl !== requestUrl;
+  // 翻页/改每页条数时保留旧表格 + 遮罩，避免内容区塌缩成骨架导致页面闪烁
+  const pagingOnly = switching && sameQueryExceptPaging(api.dataUrl, requestUrl);
   // 视图切换的瞬间可能取到上一模式的响应：口径不一致时先按加载态处理
-  const matched = !switching && data !== undefined && data.grouped === (view.group === "session");
+  const matched =
+    (!switching || pagingOnly) &&
+    data !== undefined &&
+    data.grouped === (view.group === "session");
   const sessions = matched ? data.sessions : [];
   const conversations = matched ? (data.conversations ?? []) : [];
   const rows = view.group === "session" ? conversations.length : sessions.length;
@@ -118,6 +140,62 @@ export function DashcamSessions({
   if (username !== "") detailParams.set("username", username);
   const detailHref = `/users/${encodeURIComponent(userId)}/sessions?${detailParams.toString()}`;
 
+  // 分页控件独立于 body 分支：翻页过渡期保持挂载，按钮不会随表格一起消失
+  const showPagination = matched && rows > 0;
+  const pagination = (
+    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+      <span>
+        {total === null
+          ? `第 ${page} 页 · 每页 ${pageSize} 条`
+          : `共 ${total} 个会话 · 第 ${page} / ${totalPages ?? 1} 页`}
+        {data?.unmatched === undefined
+          ? ""
+          : ` · 另有 ${data.unmatched} 条无法归属到该用户（无效或已失效 key）`}
+      </span>
+      <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1" role="group" aria-label="每页条数">
+          <span className="mr-0.5">每页</span>
+          {PAGE_SIZES.map((size) => (
+            <Button
+              key={size}
+              type="button"
+              size="sm"
+              variant={pageSize === size ? "secondary" : "ghost"}
+              aria-pressed={pageSize === size}
+              data-testid="sessions-page-size"
+              onClick={() => {
+                setPageSize(size);
+                setPage(1);
+              }}
+            >
+              {size}
+            </Button>
+          ))}
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={page <= 1 || pagingOnly}
+          data-testid="sessions-prev-page"
+          onClick={() => setPage((value) => Math.max(1, value - 1))}
+        >
+          上一页
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={(totalPages === null ? rows < pageSize : page >= totalPages) || pagingOnly}
+          data-testid="sessions-next-page"
+          onClick={() => setPage((value) => value + 1)}
+        >
+          下一页
+        </Button>
+      </div>
+    </div>
+  );
+
   // 渲染分支按状态收敛为平铺 if 链（替代嵌套三元，单个状态可独立增改）
   let body: ReactNode;
   if (api.error !== undefined) {
@@ -138,7 +216,7 @@ export function DashcamSessions({
   } else if (!matched || data === undefined) {
     body = (
       <div
-        className="h-40 w-full rounded-lg skeleton-shimmer"
+        className="min-h-[70vh] w-full rounded-lg skeleton-shimmer"
         aria-busy="true"
         data-testid="sessions-loading"
       />
@@ -197,70 +275,28 @@ export function DashcamSessions({
         {/* 100 条/页时整张卡会长到几屏高，限高滚动 + 粘性表头，页脚才够得着 */}
         {/* 内层 table-container 自带 overflow-x-auto，会成为 sticky 的滚动容器（且它不纵向滚动），
             这里改成 visible，让限高滚动与粘性表头都落在这一层 */}
-        <div className="max-h-[70vh] overflow-auto rounded-xl border [&>[data-slot=table-container]]:overflow-visible">
-          {view.group === "session" ? (
-            <ConversationTable
-              rows={conversations}
-              onOpen={(row) => {
-                if (row.sessionKey === undefined) setSelected(row.last);
-                else setThread(row);
-              }}
-            />
-          ) : (
-            <RequestTable rows={sessions} onOpen={setSelected} />
-          )}
-        </div>
-
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span>
-            {total === null
-              ? `第 ${page} 页 · 每页 ${pageSize} 条`
-              : `共 ${total} 个会话 · 第 ${page} / ${totalPages ?? 1} 页`}
-            {data.unmatched === undefined
-              ? ""
-              : ` · 另有 ${data.unmatched} 条无法归属到该用户（无效或已失效 key）`}
-          </span>
-          <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1" role="group" aria-label="每页条数">
-              <span className="mr-0.5">每页</span>
-              {PAGE_SIZES.map((size) => (
-                <Button
-                  key={size}
-                  type="button"
-                  size="sm"
-                  variant={pageSize === size ? "secondary" : "ghost"}
-                  aria-pressed={pageSize === size}
-                  data-testid="sessions-page-size"
-                  onClick={() => {
-                    setPageSize(size);
-                    setPage(1);
-                  }}
-                >
-                  {size}
-                </Button>
-              ))}
-            </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={page <= 1}
-              data-testid="sessions-prev-page"
-              onClick={() => setPage((value) => Math.max(1, value - 1))}
-            >
-              上一页
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={totalPages === null ? rows < pageSize : page >= totalPages}
-              data-testid="sessions-next-page"
-              onClick={() => setPage((value) => value + 1)}
-            >
-              下一页
-            </Button>
+        <div className="relative">
+          <div className="max-h-[70vh] min-h-[70vh] overflow-auto rounded-xl border [&>[data-slot=table-container]]:overflow-visible">
+            {view.group === "session" ? (
+              <ConversationTable
+                rows={conversations}
+                onOpen={(row) => {
+                  if (row.sessionKey === undefined) setSelected(row.last);
+                  else setThread(row);
+                }}
+              />
+            ) : (
+              <RequestTable rows={sessions} onOpen={setSelected} />
+            )}
           </div>
+          {pagingOnly ? (
+            <div
+              className="absolute inset-0 z-20 flex items-center justify-center rounded-xl bg-card/70 text-xs text-muted-foreground"
+              role="status"
+            >
+              加载第 {page} 页…
+            </div>
+          ) : null}
         </div>
       </>
     );
@@ -301,6 +337,7 @@ export function DashcamSessions({
           <SamplingNotice sampling={data.sampling} />
         ) : null}
         {body}
+        {showPagination ? pagination : null}
       </div>
 
       <DashcamDetailDialog

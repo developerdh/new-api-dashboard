@@ -37,7 +37,7 @@
 | `sessions-page` | 独立列表页根节点 | `src/app/(console)/users/[id]/sessions/sessions-client.tsx` | 确认独立页渲染 | T7 |
 | `sessions-load-state` | 独立页页脚「已加载 N」 | `sessions-client.tsx` | 累加加载计数断言 | T7 |
 | `sessions-load-more` | 「加载更多」按钮（可加载时才存在） | `sessions-client.tsx` | 累加加载动作 | T7 |
-| `sessions-loading` | 列表加载骨架（初始 / 切换日期等口径 / 翻页过渡态） | `dashcam-sessions.tsx`、`sessions-client.tsx`（两入口） | 断言切换筛选有加载反馈、空态不提前出现 | T4（可选） |
+| `sessions-loading` | 列表加载骨架（初始 / 切换日期等口径；卡片入口翻页改为保留旧表 + 遮罩） | `dashcam-sessions.tsx`、`sessions-client.tsx`（两入口） | 断言切换筛选有加载反馈、空态不提前出现 | T4（可选） |
 | `sessions-retry` | 错误态「重试」按钮（两入口共用命名） | `dashcam-sessions.tsx`、`sessions-client.tsx` | 接口失败后重试 | 暂无（预留） |
 | `sessions-page-size`（多个，20/50/100） | 卡片入口「每页条数」切换按钮组 | `dashcam-sessions.tsx` | 切换翻页步长 | 暂无（预留） |
 | `sessions-prev-page` / `sessions-next-page` | 卡片入口上一页 / 下一页按钮 | `dashcam-sessions.tsx` | 卡片入口翻页 | 暂无（预留） |

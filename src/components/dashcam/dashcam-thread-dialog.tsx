@@ -30,7 +30,7 @@ import { ThreadUserInputs } from "@/components/dashcam/thread-user-inputs";
 import { TokenPair } from "@/components/dashcam/token-pair";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { formatBytes, formatDateTimeSecond } from "@/lib/format";
+import { formatBytes, formatCompactNumber, formatDateTimeSecond, formatNumber } from "@/lib/format";
 import { useApi } from "@/lib/use-api";
 import { cn } from "@/lib/utils";
 import type {
@@ -39,6 +39,7 @@ import type {
   DashcamSessionDetail,
   DashcamThread,
   DashcamThreadTurn,
+  DashcamUsage,
 } from "@/server/dashcam/types";
 
 function SectionTitle({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
@@ -48,6 +49,70 @@ function SectionTitle({ children, aside }: { children: ReactNode; aside?: ReactN
       <span className="h-px flex-1 bg-border" />
       {aside}
     </div>
+  );
+}
+
+/**
+ * 会话级 token 汇总：服务端从索引字段累加，不读正文。
+ * 总计沿用平台口径（Σ输入 + Σ输出）；缓存命中是输入的细分，不与输入并列相加。
+ */
+function ConversationTokenSummary({
+  usage,
+  turns,
+}: {
+  usage?: DashcamUsage;
+  turns?: number;
+}) {
+  if (usage === undefined) {
+    return (
+      <span className="text-muted-foreground" title="旧采集记录没有 token 字段">
+        Token —
+      </span>
+    );
+  }
+  const { promptTokens, completionTokens } = usage;
+  const total =
+    promptTokens === undefined || completionTokens === undefined
+      ? undefined
+      : promptTokens + completionTokens;
+  const cached = usage.cachedTokens ?? 0;
+  const cacheWrite = usage.cacheWriteTokens ?? 0;
+  const coverage = turns === undefined ? "" : ` · ${turns} 轮有 token 数据`;
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5">
+      <span
+        className="rounded-md border px-1.5 py-0.5 tabular-nums"
+        title={`会话内累计：总计 = Σ输入 + Σ输出（OpenAI 语义已含缓存命中；Anthropic 缓存另见标签）。字段缺失显示 —${coverage}`}
+      >
+        总计 {total === undefined ? "—" : formatNumber(total)}
+      </span>
+      <span
+        className="rounded-md bg-info/15 px-1.5 py-0.5 tabular-nums text-info"
+        title="输入 token 累计"
+      >
+        输入 {promptTokens === undefined ? "—" : formatNumber(promptTokens)}
+      </span>
+      <span
+        className="rounded-md bg-success/15 px-1.5 py-0.5 tabular-nums text-success"
+        title="输出 token 累计"
+      >
+        输出 {completionTokens === undefined ? "—" : formatNumber(completionTokens)}
+      </span>
+      <span
+        className="rounded-md bg-warning/20 px-1.5 py-0.5 text-[10px] tabular-nums text-warning"
+        title="缓存命中输入 token 累计（属于输入的一部分）"
+      >
+        缓存命中 {formatCompactNumber(cached)}
+      </span>
+      {cacheWrite > 0 ? (
+        <span
+          className="rounded-md bg-warning/20 px-1.5 py-0.5 text-[10px] tabular-nums text-warning"
+          title="缓存写入 token 累计（Anthropic 专有）"
+        >
+          缓存写入 {formatCompactNumber(cacheWrite)}
+        </span>
+      ) : null}
+    </span>
   );
 }
 
@@ -574,6 +639,11 @@ export function DashcamThreadDialog({
                     {formatDateTimeSecond(conversation.firstEpoch)} →{" "}
                     {formatDateTimeSecond(conversation.lastEpoch)}
                   </span>
+                  <span>·</span>
+                  <ConversationTokenSummary
+                    usage={conversation.usage}
+                    turns={conversation.usageTurns}
+                  />
                   {conversation.failedCount > 0 ? (
                     <>
                       <span>·</span>

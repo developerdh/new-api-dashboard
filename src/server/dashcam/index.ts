@@ -135,6 +135,39 @@ export function usageOfIndexEntry(entry: DashcamIndexEntry): DashcamUsage | unde
   };
 }
 
+/**
+ * 把一轮 usage 累加到会话行。字段缺失不写 0（「未知」与「真实为 0」分开）；
+ * 返回是否有任意字段，便于记录累计覆盖的轮次数。
+ */
+export function accumulateConversationUsage(
+  row: DashcamConversationRow,
+  part: DashcamUsage | undefined,
+): boolean {
+  if (part === undefined) return false;
+  const usage = row.usage ?? {};
+  let counted = false;
+  if (part.promptTokens !== undefined) {
+    usage.promptTokens = (usage.promptTokens ?? 0) + part.promptTokens;
+    counted = true;
+  }
+  if (part.completionTokens !== undefined) {
+    usage.completionTokens = (usage.completionTokens ?? 0) + part.completionTokens;
+    counted = true;
+  }
+  if (part.cachedTokens !== undefined) {
+    usage.cachedTokens = (usage.cachedTokens ?? 0) + part.cachedTokens;
+    counted = true;
+  }
+  if (part.cacheWriteTokens !== undefined) {
+    usage.cacheWriteTokens = (usage.cacheWriteTokens ?? 0) + part.cacheWriteTokens;
+    counted = true;
+  }
+  if (!counted) return false;
+  row.usage = usage;
+  row.usageTurns = (row.usageTurns ?? 0) + 1;
+  return true;
+}
+
 function toText(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
@@ -588,26 +621,29 @@ export function groupConversations(rows: DashcamSessionRow[]): DashcamConversati
     const at = item.startedAt === "" ? item.startedAtEpoch * 1000 : Date.parse(item.startedAt) || item.startedAtEpoch * 1000;
     const existing = groups.get(key);
     if (existing === undefined) {
+      const row: DashcamConversationRow = {
+        ...(item.sessionKey === undefined ? {} : { sessionKey: item.sessionKey }),
+        firstEpoch: item.startedAtEpoch,
+        lastEpoch: item.startedAtEpoch,
+        requestCount: 1,
+        models: [],
+        failedCount: item.status >= 400 ? 1 : 0,
+        truncatedCount: (item.requestTruncated ? 1 : 0) + (item.responseTruncated ? 1 : 0),
+        totalRequestBytes: item.requestBytes,
+        totalResponseBytes: item.responseBytes,
+        last: item,
+      };
+      accumulateConversationUsage(row, item.usage);
       groups.set(key, {
         models: new Set(item.model === "" ? [] : [item.model]),
         lastAt: at,
-        row: {
-          ...(item.sessionKey === undefined ? {} : { sessionKey: item.sessionKey }),
-          firstEpoch: item.startedAtEpoch,
-          lastEpoch: item.startedAtEpoch,
-          requestCount: 1,
-          models: [],
-          failedCount: item.status >= 400 ? 1 : 0,
-          truncatedCount: (item.requestTruncated ? 1 : 0) + (item.responseTruncated ? 1 : 0),
-          totalRequestBytes: item.requestBytes,
-          totalResponseBytes: item.responseBytes,
-          last: item,
-        },
+        row,
       });
       continue;
     }
 
     const group = existing.row;
+    accumulateConversationUsage(group, item.usage);
     group.requestCount += 1;
     group.totalRequestBytes += item.requestBytes;
     group.totalResponseBytes += item.responseBytes;
@@ -758,21 +794,23 @@ export async function scanConversations(
           return;
         }
         const row = toSessionRow(entry, date);
+        const conversationRow: DashcamConversationRow = {
+          firstEpoch: startedAtEpoch,
+          lastEpoch: startedAtEpoch,
+          requestCount: 1,
+          models: [],
+          failedCount: entry.s >= 400 ? 1 : 0,
+          truncatedCount: (requestTruncated ? 1 : 0) + (responseTruncated ? 1 : 0),
+          totalRequestBytes: entry.rq,
+          totalResponseBytes: entry.rs,
+          last: row,
+        };
+        accumulateConversationUsage(conversationRow, usageOfIndexEntry(entry));
         groups.set(key, {
           models: new Set(entry.m === "" ? [] : [entry.m]),
           lastAt: at,
           matchedCount: 1,
-          row: {
-            firstEpoch: startedAtEpoch,
-            lastEpoch: startedAtEpoch,
-            requestCount: 1,
-            models: [],
-            failedCount: entry.s >= 400 ? 1 : 0,
-            truncatedCount: (requestTruncated ? 1 : 0) + (responseTruncated ? 1 : 0),
-            totalRequestBytes: entry.rq,
-            totalResponseBytes: entry.rs,
-            last: row,
-          },
+          row: conversationRow,
         });
         return;
       }
@@ -785,28 +823,31 @@ export async function scanConversations(
           return;
         }
         const row = toSessionRow(entry, date);
+        const conversationRow: DashcamConversationRow = {
+          sessionKey: entry.k,
+          firstEpoch: startedAtEpoch,
+          lastEpoch: startedAtEpoch,
+          requestCount: 1,
+          models: [],
+          failedCount: entry.s >= 400 ? 1 : 0,
+          truncatedCount: (requestTruncated ? 1 : 0) + (responseTruncated ? 1 : 0),
+          totalRequestBytes: entry.rq,
+          totalResponseBytes: entry.rs,
+          last: row,
+        };
+        accumulateConversationUsage(conversationRow, usageOfIndexEntry(entry));
         groups.set(key, {
           models: new Set(entry.m === "" ? [] : [entry.m]),
           lastAt: at,
           matchedCount: matched ? 1 : 0,
-          row: {
-            sessionKey: entry.k,
-            firstEpoch: startedAtEpoch,
-            lastEpoch: startedAtEpoch,
-            requestCount: 1,
-            models: [],
-            failedCount: entry.s >= 400 ? 1 : 0,
-            truncatedCount: (requestTruncated ? 1 : 0) + (responseTruncated ? 1 : 0),
-            totalRequestBytes: entry.rq,
-            totalResponseBytes: entry.rs,
-            last: row,
-          },
+          row: conversationRow,
         });
         if (!matched) zeroMatchedKeys.add(key);
         return;
       }
 
       const group = existing.row;
+      accumulateConversationUsage(group, usageOfIndexEntry(entry));
       group.requestCount += 1;
       if (matched) {
         if (existing.matchedCount === 0) zeroMatchedKeys.delete(key);

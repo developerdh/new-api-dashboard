@@ -282,8 +282,14 @@ describe("会话聚合", () => {
   it("同用户不同指纹共用会话键合并，缺键的请求独立成行，且不依赖输入顺序", () => {
     const rows: DashcamSessionRow[] = [
       // 故意不按倒序输入，验证 last / firstEpoch / lastEpoch 按真实时间选取
-      { traceId: T1, fp: FP_A, date: "2026-11-13", sessionKey: S1, startedAtEpoch: 100, model: "gpt-4o-mini" },
-      { traceId: T2, fp: FP_B, date: "2026-11-13", sessionKey: S1, startedAtEpoch: 200, model: "gpt-4o" },
+      {
+        traceId: T1, fp: FP_A, date: "2026-11-13", sessionKey: S1, startedAtEpoch: 100, model: "gpt-4o-mini",
+        usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 50 },
+      },
+      {
+        traceId: T2, fp: FP_B, date: "2026-11-13", sessionKey: S1, startedAtEpoch: 200, model: "gpt-4o",
+        usage: { promptTokens: 200, completionTokens: 30, cachedTokens: 60, cacheWriteTokens: 5 },
+      },
       { traceId: T3, fp: FP_B, date: "2026-11-13", model: "gemini", startedAtEpoch: 150 },
     ].map((item) => ({
       path: "/v1/chat/completions",
@@ -313,10 +319,58 @@ describe("会话聚合", () => {
     expect(merged?.models.sort()).toEqual(["gpt-4o", "gpt-4o-mini"]);
     expect(merged?.firstEpoch).toBe(100);
     expect(merged?.lastEpoch).toBe(200);
+    expect(merged?.usage).toEqual({
+      promptTokens: 300,
+      completionTokens: 50,
+      cachedTokens: 110,
+      cacheWriteTokens: 5,
+    });
+    expect(merged?.usageTurns).toBe(2);
 
     const single = groups.find((group) => group.sessionKey === undefined);
     expect(single?.requestCount).toBe(1);
     expect(single?.last.fp).toBe(FP_B);
+    expect(single?.usage).toBeUndefined();
+  });
+
+  it("scanConversations 累加索引 token：覆盖窗口内全部轮次，缺字段保持缺省", async () => {
+    const lines = [
+      entry(T1, FP_A, "2026-11-13T09:00:00+08:00", { k: S1, pt: 100, ct: 20, cc: 50 }),
+      entry(T2, FP_A, "2026-11-13T10:00:00+08:00", { k: S1, s: 503, pt: 200, ct: 30, cc: 60, cw: 5 }),
+      entry(T3, FP_A, "2026-11-13T11:00:00+08:00", { pt: 7 }),
+    ];
+    await writeFile(join(dir, "index", "2026-11-13.ndjson"), lines.join("\n") + "\n", "utf8");
+    clearCache();
+
+    const base = {
+      dir,
+      start: START,
+      end: END,
+      maxDays: 31,
+      fingerprints: new Set([FP_A]),
+      knownFingerprints: new Set([FP_A]),
+      limit: 10,
+    };
+    const all = await scanConversations(base);
+    const s1 = all.conversations.find((row) => row.sessionKey === S1);
+    expect(s1?.usage).toEqual({
+      promptTokens: 300,
+      completionTokens: 50,
+      cachedTokens: 110,
+      cacheWriteTokens: 5,
+    });
+    expect(s1?.usageTurns).toBe(2);
+    const single = all.conversations.find((row) => row.sessionKey === undefined);
+    expect(single?.usage).toEqual({ promptTokens: 7 });
+    expect(single?.usageTurns).toBe(1);
+
+    // 请求级筛选只决定哪些会话入选；累计仍覆盖窗口内完整轮次（与 requestCount 同口径）
+    const failed = await scanConversations({ ...base, failedOnly: true });
+    const failedS1 = failed.conversations.find((row) => row.sessionKey === S1);
+    expect(failedS1?.requestCount).toBe(2);
+    expect(failedS1?.matchedCount).toBe(1);
+    expect(failedS1?.usage).toEqual(s1?.usage);
+    expect(failedS1?.usageTurns).toBe(2);
   });
 
   it("scanConversations 全量分组后切片，能给出准确的会话总数", async () => {
@@ -333,6 +387,7 @@ describe("会话聚合", () => {
     expect(result.conversations[0]?.requestCount).toBe(2);
     expect(result.conversations[0]?.last.traceId).toBe(T2);
     expect(result.conversations[0]?.matchedCount).toBeUndefined();
+    expect(result.conversations[0]?.usage).toBeUndefined();
     expect(result.total).toBe(1);
     expect(result.hasMore).toBe(false);
     expect(result.partial).toBe(false);
