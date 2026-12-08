@@ -30,7 +30,7 @@ import { ThreadUserInputs } from "@/components/dashcam/thread-user-inputs";
 import { TokenPair } from "@/components/dashcam/token-pair";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { formatBytes, formatCompactNumber, formatDateTimeSecond, formatNumber } from "@/lib/format";
+import { formatBytes, formatDateTimeSecond, formatNumber } from "@/lib/format";
 import { useApi } from "@/lib/use-api";
 import { cn } from "@/lib/utils";
 import type {
@@ -102,14 +102,14 @@ function ConversationTokenSummary({
         className="rounded-md bg-warning/20 px-1.5 py-0.5 text-[10px] tabular-nums text-warning"
         title="缓存命中输入 token 累计（属于输入的一部分）"
       >
-        缓存命中 {formatCompactNumber(cached)}
+        缓存命中 {formatNumber(cached)}
       </span>
       {cacheWrite > 0 ? (
         <span
           className="rounded-md bg-warning/20 px-1.5 py-0.5 text-[10px] tabular-nums text-warning"
           title="缓存写入 token 累计（Anthropic 专有）"
         >
-          缓存写入 {formatCompactNumber(cacheWrite)}
+          缓存写入 {formatNumber(cacheWrite)}
         </span>
       ) : null}
     </span>

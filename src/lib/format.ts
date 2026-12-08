@@ -69,22 +69,6 @@ export function formatQuota(quota: number, quotaPerUsd: number = QUOTA_PER_USD):
   return `$${usd.toFixed(digits)}`;
 }
 
-/** 大数 → 百万（M）单位，保留 1 位小数（12917870424 → 12917.9M）。 */
-export function formatMillions(value: number): string {
-  if (!Number.isFinite(value)) return "—";
-  return `${(value / 1_000_000).toFixed(1)}M`;
-}
-
-/**
- * Token 计数导出格式：< 0.1M 输出千分位原值（99,999），≥ 0.1M 换 M 单位 1 位小数（12.3M）。
- * 不用 formatCompactNumber：zh-CN compact 输出「万」口径，混合单位的列在 Excel 中无法排序求和。
- */
-export function formatTokenExport(value: number): string {
-  if (!Number.isFinite(value)) return "—";
-  if (Math.abs(value) < 100_000) return numberFormatter.format(value);
-  return formatMillions(value);
-}
-
 /** 字节数（1024 进制，保留 1 位小数）：913 → 913 B，1243 → 1.2 KB。 */
 export function formatBytes(value: number): string {
   if (!Number.isFinite(value) || value < 0) return "—";

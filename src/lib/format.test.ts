@@ -14,7 +14,6 @@ import {
   formatNumber,
   formatPercent,
   formatQuota,
-  formatTokenExport,
   toDateInputValue,
 } from "@/lib/format";
 
@@ -35,14 +34,6 @@ describe("数字格式化", () => {
     expect(formatDelta(12.34)).toBe("+12.3%");
     expect(formatDelta(-5)).toBe("-5.0%");
     expect(formatDelta(Number.NaN)).toBe("—");
-  });
-
-  it("Token 导出：< 0.1M 千分位原值，≥ 0.1M 换 M 单位", () => {
-    expect(formatTokenExport(99_999)).toBe("99,999");
-    expect(formatTokenExport(100_000)).toBe("0.1M");
-    expect(formatTokenExport(12_345_678)).toBe("12.3M");
-    expect(formatTokenExport(0)).toBe("0");
-    expect(formatTokenExport(Number.NaN)).toBe("—");
   });
 });
 
