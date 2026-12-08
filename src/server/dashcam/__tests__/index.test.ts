@@ -8,7 +8,6 @@ import { clearCache } from "@/server/cache";
 import {
   decodeCursor,
   encodeCursor,
-  groupConversations,
   parseIndexLine,
   parseIndexText,
   scanConversations,
@@ -16,7 +15,6 @@ import {
   scanThread,
 } from "@/server/dashcam/index";
 import { parseThreadCursor } from "@/server/dashcam/query";
-import type { DashcamSessionRow } from "@/server/dashcam/types";
 
 const FP_A = "dbbbf1891a47";
 const FP_B = "aaaaaaaaaaaa";
@@ -279,46 +277,39 @@ describe("h 字段 harness 解码（08 会话聚合）", () => {
 });
 
 describe("会话聚合", () => {
-  it("同用户不同指纹共用会话键合并，缺键的请求独立成行，且不依赖输入顺序", () => {
-    const rows: DashcamSessionRow[] = [
-      // 故意不按倒序输入，验证 last / firstEpoch / lastEpoch 按真实时间选取
-      {
-        traceId: T1, fp: FP_A, date: "2026-11-13", sessionKey: S1, startedAtEpoch: 100, model: "gpt-4o-mini",
-        usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 50 },
-      },
-      {
-        traceId: T2, fp: FP_B, date: "2026-11-13", sessionKey: S1, startedAtEpoch: 200, model: "gpt-4o",
-        usage: { promptTokens: 200, completionTokens: 30, cachedTokens: 60, cacheWriteTokens: 5 },
-      },
-      { traceId: T3, fp: FP_B, date: "2026-11-13", model: "gemini", startedAtEpoch: 150 },
-    ].map((item) => ({
-      path: "/v1/chat/completions",
-      protocol: "openai-chat" as const,
-      status: 200,
-      stream: false,
-      durationMs: 1,
-      firstTokenMs: 1,
-      requestBytes: 10,
-      responseBytes: 20,
-      requestTruncated: false,
-      responseTruncated: false,
-      clientAborted: false,
-      clientEosClosed: false,
-      gzip: { request: false, response: false },
-      startedAt: "",
-      ...item,
-    }));
+  it("同用户不同指纹共用会话键合并，缺键的请求独立成行，且不依赖输入顺序", async () => {
+    // 直接走生产路径 scanConversations：索引行不按时间排序，验证 last / firstEpoch / lastEpoch 按真实时间选取
+    const lines = [
+      entry(T2, FP_B, "2026-11-13T10:00:00+08:00", {
+        k: S1, m: "gpt-4o", pt: 200, ct: 30, cc: 60, cw: 5,
+      }),
+      entry(T1, FP_A, "2026-11-13T09:00:00+08:00", {
+        k: S1, m: "gpt-4o-mini", pt: 100, ct: 20, cc: 50,
+      }),
+      entry(T3, FP_B, "2026-11-13T11:00:00+08:00", { m: "gemini" }),
+    ];
+    await writeFile(join(dir, "index", "2026-11-13.ndjson"), lines.join("\n") + "\n", "utf8");
+    clearCache();
 
-    const groups = groupConversations(rows);
-    expect(groups).toHaveLength(2);
+    const userFps = new Set([FP_A, FP_B]);
+    const result = await scanConversations({
+      dir,
+      start: START,
+      end: END,
+      maxDays: 31,
+      fingerprints: userFps,
+      knownFingerprints: userFps,
+      limit: 10,
+    });
+    expect(result.conversations).toHaveLength(2);
 
-    const merged = groups.find((group) => group.sessionKey === S1);
+    const merged = result.conversations.find((group) => group.sessionKey === S1);
     expect(merged?.requestCount).toBe(2);
     expect(merged?.last.traceId).toBe(T2);
     expect(merged?.last.fp).toBe(FP_B);
     expect(merged?.models.sort()).toEqual(["gpt-4o", "gpt-4o-mini"]);
-    expect(merged?.firstEpoch).toBe(100);
-    expect(merged?.lastEpoch).toBe(200);
+    expect(merged?.firstEpoch).toBe(Math.floor(Date.parse("2026-11-13T09:00:00+08:00") / 1000));
+    expect(merged?.lastEpoch).toBe(Math.floor(Date.parse("2026-11-13T10:00:00+08:00") / 1000));
     expect(merged?.usage).toEqual({
       promptTokens: 300,
       completionTokens: 50,
@@ -327,7 +318,7 @@ describe("会话聚合", () => {
     });
     expect(merged?.usageTurns).toBe(2);
 
-    const single = groups.find((group) => group.sessionKey === undefined);
+    const single = result.conversations.find((group) => group.sessionKey === undefined);
     expect(single?.requestCount).toBe(1);
     expect(single?.last.fp).toBe(FP_B);
     expect(single?.usage).toBeUndefined();
@@ -626,6 +617,7 @@ describe("会话聚合", () => {
     expect(page2.total).toBe(totalTurns);
     expect(page2.turns).toHaveLength(5);
     expect(page2.hasOlder).toBe(false);
+    expect(page2.nextCursor).toBeUndefined();
     expect(page2.rangeStart).toBe(1);
     expect(page2.rangeEnd).toBe(5);
 
@@ -717,6 +709,7 @@ describe("scanThread", () => {
     expect(second.total).toBe(205);
     expect(second.turns.map((turn) => turn.index)).toEqual([1, 2, 3, 4, 5]);
     expect(second.hasOlder).toBe(false);
+    expect(second.nextCursor).toBeUndefined();
     expect(second.truncated).toBe(false);
     expect(second.turns.at(-1)?.prev).toEqual({ traceId: trace(3), date: "2026-11-13" });
   });

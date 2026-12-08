@@ -150,7 +150,7 @@ describe("CSV 转义与流式输出", () => {
 });
 
 describe("行映射与文件名", () => {
-  it("五类数据集行顺序与可读格式口径一致", () => {
+  it("五类数据集行顺序与可计算数值口径一致", () => {
     expect(
       rowsForUsersRanking([
         {
@@ -162,13 +162,13 @@ describe("行映射与文件名", () => {
           requestCount: 9,
         },
       ]),
-    ).toEqual([[7, "爱丽丝", "alice", "$12.30", "12.3M", "9"]]);
+    ).toEqual([[7, "爱丽丝", "alice", 12.3, 12_345_678, 9]]);
 
     expect(
       rowsForUsersRanking([
         { userId: 8, username: "bob", totalQuota: 100, totalTokens: 99_999, requestCount: 3 },
       ]),
-    ).toEqual([[8, "", "bob", "$0.0002", "99,999", "3"]]);
+    ).toEqual([[8, "", "bob", 0.0002, 99_999, 3]]);
 
     expect(
       rowsForTrend([
@@ -183,7 +183,7 @@ describe("行映射与文件名", () => {
           activeUsers: 1,
         },
       ]),
-    ).toEqual([["2026-11-10 00:00", "2026-11-10", "$2.00", "2", "3", "4", "5"]]);
+    ).toEqual([["2026-11-10 00:00", "2026-11-10", 2, 2, 3, 4, 5]]);
 
     expect(
       rowsForModelsRanking([
@@ -195,7 +195,7 @@ describe("行映射与文件名", () => {
           avgCost: 500_000,
         },
       ]),
-    ).toEqual([["gpt-4o", "$0.0000", "20", "4", "$1.00"]]);
+    ).toEqual([["gpt-4o", 0.00002, 20, 4, 1]]);
 
     expect(
       rowsForModelsTrend([
@@ -214,7 +214,7 @@ describe("行映射与文件名", () => {
           ],
         },
       ]),
-    ).toEqual([["2026-11-10 00:00", "2026-11-10", "gpt-4o", "$0.0000", "2", "3", "4", "5"]]);
+    ).toEqual([["2026-11-10 00:00", "2026-11-10", "gpt-4o", 0.000002, 2, 3, 4, 5]]);
 
     expect(
       rowsForUserModels([
@@ -228,7 +228,7 @@ describe("行映射与文件名", () => {
           completionShare: 0.6667,
         },
       ]),
-    ).toEqual([["gpt-4o", "$0.0000", "300", "100", "200", "33.3%", "66.7%"]]);
+    ).toEqual([["gpt-4o", 0.00002, 300, 100, 200, 33.33, 66.67]]);
   });
 
   it("文件名含 dataset 与区间", () => {
@@ -321,7 +321,7 @@ describe("滑动窗口限流", () => {
 });
 
 describe("GET /api/export/csv", () => {
-  it("usersRanking：返回 CSV 附件，中文表头 + 可读数值，逗号单元格转义与 BOM", async () => {
+  it("usersRanking：返回 CSV 附件，中文表头 + 可计算数值，逗号单元格转义与 BOM", async () => {
     trendUser.mockResolvedValue({
       data: {
         rows: [
@@ -352,8 +352,8 @@ describe("GET /api/export/csv", () => {
     expect(
       text.startsWith(`${CSV_BOM}用户ID,显示名称,用户名,消耗额度($),消耗Token,请求次数`),
     ).toBe(true);
-    // 千分位逗号单元格须引号包裹，Excel 中仍为单格
-    expect(text).toContain('7,爱丽丝,"a,b",$0.0002,"99,999",9');
+    // 数值列为纯数字（表头已标单位），用户名逗号仍按 CSV 规则转义
+    expect(text).toContain('7,爱丽丝,"a,b",0.0002,99999,9');
   });
 
   it("trend：走既有趋势 service（默认粒度 day），输出桶列", async () => {
@@ -379,7 +379,7 @@ describe("GET /api/export/csv", () => {
     expect(response.status).toBe(200);
     const text = await response.text();
     expect(text).toContain("桶起点,桶标签");
-    expect(text).toContain("2026-11-10 00:00,2026-11-10,$2.00,2,3,4,5");
+    expect(text).toContain("2026-11-10 00:00,2026-11-10,2,2,3,4,5");
     expect(trendLoader).toHaveBeenCalledWith(
       expect.objectContaining({ compare: "none", params: expect.objectContaining({ granularity: "day" }) }),
     );
@@ -408,13 +408,13 @@ describe("GET /api/export/csv", () => {
       request(`dataset=modelsRanking&start=${T0}&end=${T1}&limit=20`, "198.51.100.2"),
     );
     expect(models.status).toBe(200);
-    expect(await models.text()).toContain("gpt-4o,$0.0000,20,4,$0.0000");
+    expect(await models.text()).toContain("gpt-4o,0.00002,20,4,0.000005");
 
     const userModels = await GET(
       request(`dataset=userModels&userId=7&start=${T0}&end=${T1}`, "198.51.100.3"),
     );
     expect(userModels.status).toBe(200);
-    expect(await userModels.text()).toContain("gpt-4o,$0.0000,300,100,200,33.3%,66.7%");
+    expect(await userModels.text()).toContain("gpt-4o,0.00002,300,100,200,33.33,66.67");
     expect(userModelsLoader).toHaveBeenCalledWith(7, { start: T0, end: T1 });
   });
 
@@ -444,7 +444,7 @@ describe("GET /api/export/csv", () => {
     expect(global_.status).toBe(200);
     const text = await global_.text();
     expect(text).toContain("桶起点,桶标签,模型");
-    expect(text).toContain("2026-11-10 00:00,11-10 00:00,deepseek-flash,$0.0000,22,3,19,7");
+    expect(text).toContain("2026-11-10 00:00,11-10 00:00,deepseek-flash,0.000022,22,3,19,7");
     expect(modelTrendLoader).toHaveBeenCalledWith(
       { start: T0, end: T1 },
       "hour",

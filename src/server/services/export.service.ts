@@ -9,16 +9,10 @@
  * - modelsTrend   → 模型 × 桶明细（消耗分布卡数据：桶起点/标签/模型/消耗/Token/请求数；可选 userId）
  * - userModels    → 单用户模型分布（模型/消耗/Token 拆分/占比，必须带 userId）
  *
- * CSV：UTF-8 BOM（Excel 兼容）、引号/逗号/换行转义、中文表头、可读数值格式
- * （额度→美元、Token→<0.1M 千分位否则 M 单位、请求数→千分位、占比→百分比、桶起点→东八区）、流式输出。
+ * CSV：UTF-8 BOM（Excel 兼容）、引号/逗号/换行转义、中文表头、数值列一律输出纯数字
+ * （单位写在表头，Excel 可直接排序/求和）、桶起点→东八区 ISO 风格、流式输出。
  */
-import {
-  formatDateTimeIso,
-  formatNumber,
-  formatPercent,
-  formatQuota,
-  formatTokenExport,
-} from "@/lib/format";
+import { formatDateTimeIso, QUOTA_PER_USD } from "@/lib/format";
 import { cacheKey } from "@/server/cache";
 import {
   QueryValidationError,
@@ -94,10 +88,25 @@ const EXPORT_HEADERS: Record<ExportDataset, readonly string[]> = {
     "消耗Token",
     "输入Token",
     "输出Token",
-    "输入占比",
-    "输出占比",
+    "输入占比(%)",
+    "输出占比(%)",
   ],
 };
+
+/** 导出数值：非有限值用 —；否则输出纯数字（不加千分位/单位/货币符号），Excel 可直接排序求和。 */
+function csvNumber(value: number): number | string {
+  return Number.isFinite(value) ? value : "—";
+}
+
+/** 额度 → 美元数值（表头已标 $），保留 6 位小数避免极小值被舍为 0。 */
+function csvQuota(quota: number): number | string {
+  return csvNumber(Number((quota / QUOTA_PER_USD).toFixed(6)));
+}
+
+/** 比例 → 百分数数值（表头已标 %），保留 2 位小数。 */
+function csvPercent(share: number): number | string {
+  return csvNumber(Number((share * 100).toFixed(2)));
+}
 
 /** 是否需要在 CSV 中转义（含引号/逗号/换行）。 */
 const CSV_QUOTE_PATTERN = /[",\r\n]/;
@@ -170,15 +179,15 @@ function csvPayload(
   };
 }
 
-/** 行映射（导出为可读格式，口径与页面展示一致，见 specs csv-export）。 */
+/** 行映射（导出为可计算数值，单位见中文表头；口径与页面展示一致）。 */
 export function rowsForUsersRanking(rows: UserRankingRow[]): unknown[][] {
   return rows.map((row) => [
     row.userId,
     row.displayName ?? "",
     row.username,
-    formatQuota(row.totalQuota),
-    formatTokenExport(row.totalTokens),
-    formatNumber(row.requestCount),
+    csvQuota(row.totalQuota),
+    csvNumber(row.totalTokens),
+    csvNumber(row.requestCount),
   ]);
 }
 
@@ -186,21 +195,21 @@ export function rowsForTrend(points: TrendPoint[]): unknown[][] {
   return points.map((point) => [
     formatDateTimeIso(point.bucketStart),
     point.label,
-    formatQuota(point.totalQuota),
-    formatTokenExport(point.totalTokens),
-    formatTokenExport(point.promptTokens),
-    formatTokenExport(point.completionTokens),
-    formatNumber(point.requestCount),
+    csvQuota(point.totalQuota),
+    csvNumber(point.totalTokens),
+    csvNumber(point.promptTokens),
+    csvNumber(point.completionTokens),
+    csvNumber(point.requestCount),
   ]);
 }
 
 export function rowsForModelsRanking(rows: ModelRankingRow[]): unknown[][] {
   return rows.map((row) => [
     row.modelName,
-    formatQuota(row.totalQuota),
-    formatTokenExport(row.totalTokens),
-    formatNumber(row.requestCount),
-    formatQuota(row.avgCost),
+    csvQuota(row.totalQuota),
+    csvNumber(row.totalTokens),
+    csvNumber(row.requestCount),
+    csvQuota(row.avgCost),
   ]);
 }
 
@@ -211,11 +220,11 @@ export function rowsForModelsTrend(series: ModelTrendSeries[]): unknown[][] {
       formatDateTimeIso(point.bucketStart),
       point.label,
       model.modelName,
-      formatQuota(point.totalQuota),
-      formatTokenExport(point.totalTokens),
-      formatTokenExport(point.promptTokens),
-      formatTokenExport(point.completionTokens),
-      formatNumber(point.requestCount),
+      csvQuota(point.totalQuota),
+      csvNumber(point.totalTokens),
+      csvNumber(point.promptTokens),
+      csvNumber(point.completionTokens),
+      csvNumber(point.requestCount),
     ]),
   );
 }
@@ -223,12 +232,12 @@ export function rowsForModelsTrend(series: ModelTrendSeries[]): unknown[][] {
 export function rowsForUserModels(rows: UserModelRow[]): unknown[][] {
   return rows.map((row) => [
     row.modelName,
-    formatQuota(row.totalQuota),
-    formatTokenExport(row.totalTokens),
-    formatTokenExport(row.promptTokens),
-    formatTokenExport(row.completionTokens),
-    formatPercent(row.promptShare),
-    formatPercent(row.completionShare),
+    csvQuota(row.totalQuota),
+    csvNumber(row.totalTokens),
+    csvNumber(row.promptTokens),
+    csvNumber(row.completionTokens),
+    csvPercent(row.promptShare),
+    csvPercent(row.completionShare),
   ]);
 }
 

@@ -602,72 +602,6 @@ function isNewerRequest(
   return traceId < curTraceId;
 }
 
-/**
- * 请求行 → 会话行（纯函数，单测与通用转换用）。
- * 同一用户下按 `sessionKey` 合并（跨 API Key 不拆分）；没有会话键的请求各自成行。
- */
-export function groupConversations(rows: DashcamSessionRow[]): DashcamConversationRow[] {
-  const groups = new Map<string, {
-    row: DashcamConversationRow;
-    models: Set<string>;
-    lastAt: number;
-  }>();
-
-  for (const item of rows) {
-    const key =
-      item.sessionKey === undefined
-        ? `req:${item.date}:${item.traceId}:${item.fp}`
-        : `sess:${item.sessionKey}`;
-    const at = item.startedAt === "" ? item.startedAtEpoch * 1000 : Date.parse(item.startedAt) || item.startedAtEpoch * 1000;
-    const existing = groups.get(key);
-    if (existing === undefined) {
-      const row: DashcamConversationRow = {
-        ...(item.sessionKey === undefined ? {} : { sessionKey: item.sessionKey }),
-        firstEpoch: item.startedAtEpoch,
-        lastEpoch: item.startedAtEpoch,
-        requestCount: 1,
-        models: [],
-        failedCount: item.status >= 400 ? 1 : 0,
-        truncatedCount: (item.requestTruncated ? 1 : 0) + (item.responseTruncated ? 1 : 0),
-        totalRequestBytes: item.requestBytes,
-        totalResponseBytes: item.responseBytes,
-        last: item,
-      };
-      accumulateConversationUsage(row, item.usage);
-      groups.set(key, {
-        models: new Set(item.model === "" ? [] : [item.model]),
-        lastAt: at,
-        row,
-      });
-      continue;
-    }
-
-    const group = existing.row;
-    accumulateConversationUsage(group, item.usage);
-    group.requestCount += 1;
-    group.totalRequestBytes += item.requestBytes;
-    group.totalResponseBytes += item.responseBytes;
-    if (item.status >= 400) group.failedCount += 1;
-    if (item.requestTruncated) group.truncatedCount += 1;
-    if (item.responseTruncated) group.truncatedCount += 1;
-    if (item.model !== "") existing.models.add(item.model);
-    if (item.startedAtEpoch < group.firstEpoch) group.firstEpoch = item.startedAtEpoch;
-    if (isNewerRequest(at, item.traceId, existing.lastAt, group.last.traceId)) {
-      existing.lastAt = at;
-      group.lastEpoch = item.startedAtEpoch;
-      group.last = item;
-    }
-  }
-
-  return [...groups.values()]
-    .map((entry) => ({ ...entry.row, models: [...entry.models] }))
-    .sort(
-      (a, b) =>
-        (b.lastEpoch - a.lastEpoch) ||
-        (a.last.traceId < b.last.traceId ? -1 : a.last.traceId > b.last.traceId ? 1 : 0),
-    );
-}
-
 export interface ConversationScanInput extends ScanInput {
   /** 分组上限覆盖（默认 `MAX_CONVERSATION_GROUPS`，仅单测可调小验证兜底路径） */
   maxGroups?: number;
@@ -1057,6 +991,8 @@ export async function scanThread(input: ThreadScanInput): Promise<ThreadScanResu
   const first = kept[0];
   const last = kept.at(-1);
   const hasOlder = eligible.length > kept.length;
+  const nextCursor =
+    hasOlder && first !== undefined ? `${first.at}:${first.entry.t}` : undefined;
 
   return {
     turns,
@@ -1064,7 +1000,7 @@ export async function scanThread(input: ThreadScanInput): Promise<ThreadScanResu
     total,
     truncated: hasOlder,
     hasOlder,
-    ...(first === undefined ? {} : { nextCursor: `${first.at}:${first.entry.t}` }),
+    ...(nextCursor === undefined ? {} : { nextCursor }),
     rangeStart: first?.index ?? 0,
     rangeEnd: last?.index ?? 0,
     scannedDates,
