@@ -31,11 +31,11 @@
 
 | # | 目标 |
 |---|---|
-| G1 | 内置 4 个有源码级证据的识别与提取策略：dsh、Codex CLI、Claude Code、opencode |
+| G1 | 内置 7 个有证据的识别与提取策略：dsh、Codex CLI、Claude Code、opencode（源码级），Codex Desktop、WorkBuddy、ZCode（抓包实证，§17） |
 | G2 | 会话键来源从「仅 body」扩展到「body + 请求头」，白名单制（逐头审核语义） |
 | G3 | 识别结果（索引 `h` 字段）写入索引并在看板展示——支持矩阵产品内可见 |
 | G4 | 未识别客户端保持现状（body 标准字段回退，`h` 缺省），聚合口径零变化 |
-| G5 | 演进路径明确：trae / workbuddy / zcode 待真实流量样本分析后内置（§10，**规划，未实现**） |
+| G5 | 演进路径明确：trae 待真实流量样本分析后内置（§10，**规划，未实现**）；workbuddy / zcode 已按抓包证据内置（§17） |
 
 **非目标**
 
@@ -44,9 +44,11 @@
 | 基于内容相似度 / 时间窗的模糊聚合 | 维持「宁可漏，不可错」 |
 | env 级配置扩展（`DASHCAM_SESSION_HEADERS`） | 否决记录见 §11.1 |
 | 聚合算法改动 | `groupConversations` 按 `k` 分组不动 |
-| trae / workbuddy / zcode 本轮内置 | 无可查证证据，否决记录见 §11.3 |
+| trae 本轮内置 | 无可查证证据，否决记录见 §11.3 |
+| 正文签名类后台请求过滤（dsh / opencode 标题请求） | 提示词原文随客户端升级即失效，误伤面大于头规则；按默认处理，见 §17 |
+| 无会话键请求生成兜底键 | 看板 `groupConversations` 已按 `req:<date>:<trace>` 单条展示，派生键与现状等价但改变 `k` 语义 |
 
-## 3. 识别信号与证据（内置四家）
+## 3. 识别信号与证据（内置四家 + §17 新增三家）
 
 | harness | 识别信号（任一命中） | 会话键来源（有序，首个非空生效） | 证据 |
 |---|---|---|---|
@@ -116,7 +118,7 @@ type keySource struct {
 }
 ```
 
-内置表（初版 4 条 + 通用回退，表序即识别优先级；规则互斥，表序仅定义确定性）：
+内置表（初版 4 条 + §17 新增 3 条 + 通用回退，表序即识别优先级；规则互斥，表序仅定义确定性）：
 
 ```go
 var harnessProfiles = []harnessProfile{
@@ -131,17 +133,21 @@ var harnessProfiles = []harnessProfile{
 }
 ```
 
-`begin` 拷贝的头集合（as-built 共 7 个，全表引用 + 通用回退所需）：
+`begin` 拷贝的头集合（as-built 共 11 个，全表引用 + 通用回退 + 后台规则所需）：
 
 | 头 | 用途 |
 |---|---|
 | `X-Deepseek-Harness-Session-Id` | dsh 检测① + 键候选① |
-| `X-Session-Id` | 预留：dsh pi-ai 栈 compat 开启后的承接（§6.5） |
+| `X-Session-Id` | ZCode 键候选；预留 dsh pi-ai 栈 compat 承接（§6.5） |
 | `X-Opencode-Session` | opencode 检测 + 键候选 |
 | `Session-Id` | codex 键候选 |
 | `Originator` | codex 检测 |
 | `X-App` | claude-code 检测②（实现期补入设计清单） |
-| `User-Agent` | dsh / claude-code 前缀检测（截 256B） |
+| `User-Agent` | dsh / claude-code / codex-desktop / workbuddy / zcode 前缀检测（截 256B） |
+| `X-Conversation-ID` | WorkBuddy 键候选（§17） |
+| `X-Client-Product` | WorkBuddy 检测①（§17） |
+| `X-Agent-Purpose` | 后台规则：WorkBuddy `conversation_topic`（§17） |
+| `X-Zcode-Query-Source` | 后台规则：ZCode `session_title`（§17） |
 
 ## 6. 细节规则
 
@@ -172,7 +178,7 @@ var harnessProfiles = []harnessProfile{
 
 | 变更 | 内容 |
 |---|---|
-| 索引字段 | 新增 `h`（string，omitempty）：harness 名，采集端固定词表 `dsh / codex / claude-code / opencode`（可随演进加词）；读取侧宽松校验 `[a-z0-9-]{1,32}` |
+| 索引字段 | 新增 `h`（string，omitempty）：harness 名，采集端固定词表 `dsh / codex / claude-code / opencode / codex-desktop / workbuddy / zcode`（可随演进加词）；读取侧宽松校验 `[a-z0-9-]{1,32}` |
 | 看板类型 | `DashcamSessionRow` / `DashcamThreadTurn` 新增 `harness?: string`；索引条目 `DashcamIndexEntry` 新增 `h?: string` |
 | 看板展示 | 请求视图行中性 Tag（文本即 `h` 值）+ 详情对话框头部 Tag；聚合逻辑零改动 |
 | 兼容性 | 旧行无 `h` 自然缺省；`k` 口径不变，聚合行为对历史数据零影响；读取方对未知 `h` 仅展示不报错 |
@@ -191,14 +197,16 @@ var harnessProfiles = []harnessProfile{
 2. 部署顺序：dashcam → 看板 → 清空采集数据（`index` / `blobs` / `meta.json`）→ healthz 与页面路由核验（含 `GET /login`，不止 healthz）。
 3. 用户重测：真实工具对话验证 `h` 可见性 → curl 模拟验证识别矩阵 → 全量回归。
 
-## 10. 演进路径（trae / workbuddy / zcode）
+## 10. 演进路径（trae）
 
-**规划，未实现**。三家当前状态一律「待实测」，不预设规则：
+**规划，未实现**，当前仅 trae 待实测，不预设规则：
 
 1. 用户以待测工具对内网测试机发真实对话；
 2. nginx 抓包采样（mitmproxy / tcpdump），取得请求头 + body 特征样本；
 3. 按 §3 证据标准分析识别信号与会话键来源（trae-agent 为开源项目，可离线查证请求构造）；
 4. 证据充分 → 加入内置表 + 更新本文档矩阵 → 重新部署。
+
+workbuddy / zcode 已走完该路径并按抓包证据内置，见 §17。
 
 ## 11. 被否决方案
 
@@ -214,11 +222,11 @@ var harnessProfiles = []harnessProfile{
 **依据**：各工具会话 ID 均为 UUID 空间，跨工具碰撞不现实；命名空间会改变现有 `k` 口径，造成历史数据断代。
 **代价**：保留纯 value 哈希，理论上存在跨工具同值聚合（评估为可忽略）。
 
-### 11.3 七家强行内置
+### 11.3 无证据时强行内置
 
-**结论**：否决。
-**依据**：trae / workbuddy / zcode 无可查证证据，猜测性规则会导致错误聚合或永不命中。
-**代价**：三家暂不聚合，走 §10 演进路径。
+**结论**：否决（当时口径）；workbuddy / zcode 后续已按抓包证据内置，见 §17。
+**依据**：证据不足时猜测性规则会导致错误聚合或永不命中；workbuddy / zcode 的会话头与后台标记经 2026-12-09 抓包实证后才加入，trae 仍无证据。
+**代价**：trae 暂不聚合，继续走 §10 演进路径。
 
 ### 11.4 仅靠 dsh 配置层解决（不识别、不接头提取）
 
@@ -268,7 +276,7 @@ var harnessProfiles = []harnessProfile{
 | L2 | Responses 格式默认携带 `prompt_cache_key` 仅实测证实，注入条件未源码级核查 | dsh / pi-ai 升级可能使该行为消失 | 失效信号：`h=dsh` 行的 `k` 缺失率突增（看板请求视图可观察）；确认失效按 §10 演进路径补样本分析 |
 | L3 | trae / workbuddy / zcode 未内置（**规划**） | 三家流量不聚合（`h` 缺省） | 走 §10 演进路径，样本分析后加入内置表 |
 | L4 | UA 前缀识别依赖 `deepseek-harness/`、`claude-cli/` 专属前缀 | 供应商改 UA 即识别失效 | `h` 可见性使失效可发现（该工具的行不再带 `h`）；规则表可随时收紧 |
-| L5 | `begin` 拷贝 7 个候选头增加每请求开销 | 纳秒级 map 查找 + 短串拷贝 | 接受：转发路径零影响（既有红线不变） |
+| L5 | `begin` 拷贝 11 个候选头增加每请求开销 | 纳秒级 map 查找 + 短串拷贝 | 接受：转发路径零影响（既有红线不变） |
 | L6 | 会话键落在前 256 KB 之外、且距正文尾 >64 KB 时仍不聚合 | 双窗口外的键被跳过，相关请求各自成行 | 看板请求视图观察 `k` 缺失率；若有样本，按 §10 补证据后把尾窗常量调到 128 KB，或升级为受限范围全量扫描 |
 
 ## 16. 实测补记：尾部窗口补齐大请求体的会话键（2026-11-30）
@@ -284,3 +292,34 @@ var harnessProfiles = []harnessProfile{
 成本对比：全量定向扫描需扫 6,271 MB（未命中请求平均 678.6 KB/条），尾窗方案仅 591 MB（固定 64 KB/条），相差 **10.6 倍**。
 
 实现口径：保留前窗优先与头键优先；前窗无键且存在超出前窗的尾部时，仅对 `reqBuf` 末尾 64 KB 再跑一次 body 类键提取。两窗口合计扫描上限 320 KB/请求，与正文总大小解耦；头类键源、识别表、`k = sha256(value)[:16]`、索引 schema 与看板聚合逻辑均不变。历史索引不回填，已缺 `k` 的旧记录继续按单请求展示。
+
+## 17. 实测补记：多客户端策略与后台请求丢弃（2026-12-09/10）
+
+### 17.1 抓包证据
+
+对中转站入口 `172.56.71.205:80` 做 tcpdump（HTTP POST 首包），结合生产索引与正文只读分析：
+
+| 客户端 | 识别信号 | 会话键来源 | 后台请求标记 |
+|---|---|---|---|
+| WorkBuddy 5.12.3 | `X-Client-Product: WorkBuddy`；UA `WorkBuddy/5.12.3 …` | `X-Conversation-ID`（UUID，跨轮稳定；`X-Request-ID` / `X-Conversation-Message-ID` 为请求级，不用） | `X-Agent-Purpose: conversation_topic`（标题生成，带**不同**会话 ID，不丢弃会凭空多出会话） |
+| ZCode 4.1.2 | UA `ZCode/4.1.2 …` | `X-Session-Id`（UUID，跨轮稳定；`/v1/responses` 与 `/v1/chat/completions` 均带） | `X-Zcode-Query-Source: session_title`（标题生成，与父会话**同** ID） |
+| Codex Desktop | UA `Codex Desktop/0.174.0-alpha.17 …` | body `prompt_cache_key`（已核验 `k = sha256(value)[:16]`） | 无 |
+
+WorkBuddy 会话键稳定性：同一会话 11:20:37 / 11:20:40 两轮 `X-Conversation-ID` 相同、`X-Request-ID` 不同。ZCode 稳定性：11:32:57–11:35:13 五轮 `X-Session-Id` 相同，正文前缀逐轮严格继承。
+
+### 17.2 设计裁决
+
+| 项 | 裁决 | 依据 |
+|---|---|---|
+| 新增三个 profile | `workbuddy` / `zcode` / `codex-desktop` | 证据见 §17.1；Codex Desktop 独立而非并入 `codex`，避免给 CLI 增加 body 候选改变既有行为 |
+| 后台请求处理 | 独立 `backgroundRules` 表，命中即 flush 早退——不写 blob、不写索引、计入 `dropped` | 用户明确要求「不记录」，不仅仅是不展示；看板与索引 schema 零改动 |
+| 后台规则范围 | 仅两条头规则（WorkBuddy `conversation_topic`、ZCode `session_title`） | 头语义稳定、精确匹配、误伤面小 |
+| 正文标题签名 | 不启用（dsh `Create a concise title…`、opencode `You are a title generator…` 仅记录为已知模式） | 提示词随客户端升级即失效；dsh 标题请求与父会话同 `k`，默认聚合无副作用 |
+| 无会话键请求 | 不生成兜底键，沿用看板 `req:<date>:<trace>` 单条展示 | 派生键与现状等价但改变 `k` 语义 |
+| 解耦 | `background.go` 独立规则表，不 import profile；profile 不含 background 字段；签名 helper 共享 | 新增客户端不改后台规则，新增噪声不改 profile |
+
+### 17.3 实现与验证
+
+- 实现文件：`dashcam/capture.go`（候选头 11 个、三个 profile、flush 早退）、`dashcam/background.go`（新增）。
+- 验证：`go test ./...`（dashcam 模块）与前端 `pnpm test` / `pnpm typecheck` 全绿；新 profile 的 `h`/`k` 逐字节断言，后台规则命中请求无 blob、无索引行且 `dropped+1`。
+- 现场复验：部署后用三类客户端真实头样例构造请求，核对 `h`、`k = sha256(值)[:16]` 与后台请求丢弃；历史数据不回填。

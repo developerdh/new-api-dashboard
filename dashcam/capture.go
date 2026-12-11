@@ -41,7 +41,8 @@ type indexEntry struct {
 	// 只存哈希：键可能含租户、项目等业务标识，且分组只需要可比较的稳定值。
 	K string `json:"k,omitempty"`
 	// H 客户端 harness 名（08-session-aggregation-design §7）：固定词表
-	// dsh / codex / claude-code / opencode，未识别客户端缺省。
+	// dsh / codex / claude-code / opencode / codex-desktop / workbuddy / zcode，
+	// 未识别客户端缺省。
 	// 只作识别标签，不参与聚合（k 口径不变）。
 	H string `json:"h,omitempty"`
 	// token 用量（pt=输入 / ct=输出 / cc=缓存命中输入 / cw=缓存写入），采集时从响应
@@ -420,6 +421,13 @@ func (s *sink) flush(rec *record) {
 	}
 	defer rec.release()
 
+	// 后台请求（话题/标题生成）在写盘之前丢弃：不写 blob、不写索引，计入 dropped。
+	// 规则只看 begin 拷贝的候选头，与 harness 识别完全解耦。
+	if isBackground(rec.headers) {
+		s.counters.dropped.Add(1)
+		return
+	}
+
 	day := rec.start.Format("2006-01-02")
 	dir := filepath.Join(s.cfg.DashcamDir, "blobs", day, rec.token)
 	if err := s.ensureDir(dir); err != nil {
@@ -541,7 +549,7 @@ type keySource struct {
 // harnessProfile 是一个客户端工具的识别与提取策略（声明式表，
 // 08-design §3 的证据表即此表的文档化）。
 type harnessProfile struct {
-	name        string       // 索引 h 字段值；固定词表：dsh / codex / claude-code / opencode
+	name        string       // 索引 h 字段值；固定词表见 indexEntry.H 注释
 	detect      []detectRule // 有序识别规则：任一命中即认定
 	sessionKeys []keySource  // 有序会话键候选：首个非空生效
 }
@@ -619,19 +627,55 @@ var harnessProfiles = []harnessProfile{
 			{header: "X-Opencode-Session"},
 		},
 	},
+	// Codex Desktop 独立策略：不并入 codex（CLI），避免给 CLI 增加 body 候选
+	// 而改变原本不聚合的请求。实测 body prompt_cache_key 即会话 ID。
+	{
+		name: "codex-desktop",
+		detect: []detectRule{
+			{userAgent: "Codex Desktop/"},
+		},
+		sessionKeys: []keySource{
+			{body: promptCacheKeyOf},
+		},
+	},
+	// WorkBuddy：X-Conversation-ID 为会话级 UUID，X-Request-ID 等为请求级，不用。
+	{
+		name: "workbuddy",
+		detect: []detectRule{
+			{header: "X-Client-Product", headerHas: "WorkBuddy"},
+			{userAgent: "WorkBuddy/"},
+		},
+		sessionKeys: []keySource{
+			{header: "X-Conversation-ID"},
+		},
+	},
+	// ZCode：X-Session-Id 跨轮稳定，且协议无关（responses / chat-completions 均带）。
+	{
+		name: "zcode",
+		detect: []detectRule{
+			{userAgent: "ZCode/"},
+		},
+		sessionKeys: []keySource{
+			{header: "X-Session-Id"},
+		},
+	},
 }
 
 // candidateHeaders 是 begin 阶段拷贝的候选头快照：表内全部引用的头 + User-Agent
 // （X-Session-Id 为 dsh pi-ai 栈 compat 开启后的预留承接，§6.5）。检测与提取
 // 只读这份快照，不碰 http.Request。
 type candidateHeaders struct {
-	deepseekSession string // X-Deepseek-Harness-Session-Id
-	xSessionId      string // X-Session-Id（预留）
-	sessionId       string // Session-Id
-	opencodeSession string // X-Opencode-Session
-	originator      string // Originator
-	xApp            string // X-App（claude-code 检测）
-	userAgent       string // User-Agent（截 256B）
+	deepseekSession  string // X-Deepseek-Harness-Session-Id
+	xSessionId       string // X-Session-Id（ZCode 键；dsh compat 预留）
+	sessionId        string // Session-Id
+	opencodeSession  string // X-Opencode-Session
+	originator       string // Originator
+	xApp             string // X-App（claude-code 检测）
+	userAgent        string // User-Agent（截 256B）
+	conversationId   string // X-Conversation-ID（WorkBuddy 键）
+	clientProduct    string // X-Client-Product（WorkBuddy 检测）
+	agentPurpose     string // X-Agent-Purpose（后台规则：conversation_topic）
+	zcodeQuerySource string // X-Zcode-Query-Source（后台规则：session_title）
 }
 
 // get 按规范头名取拷贝值：detectRule.header / keySource.header 的唯一查表面，
@@ -652,6 +696,14 @@ func (c candidateHeaders) get(name string) string {
 		return c.xApp
 	case "User-Agent":
 		return c.userAgent
+	case "X-Conversation-ID":
+		return c.conversationId
+	case "X-Client-Product":
+		return c.clientProduct
+	case "X-Agent-Purpose":
+		return c.agentPurpose
+	case "X-Zcode-Query-Source":
+		return c.zcodeQuerySource
 	}
 	return ""
 }
@@ -673,13 +725,17 @@ func truncateUserAgent(v string) string {
 // copyCandidateHeaders 拷贝 harnessProfiles 声明的全部候选头（值截断见 §6.2）。
 func copyCandidateHeaders(h http.Header) candidateHeaders {
 	return candidateHeaders{
-		deepseekSession: truncateHeader(h.Get("X-Deepseek-Harness-Session-Id")),
-		xSessionId:      truncateHeader(h.Get("X-Session-Id")),
-		sessionId:       truncateHeader(h.Get("Session-Id")),
-		opencodeSession: truncateHeader(h.Get("X-Opencode-Session")),
-		originator:      truncateHeader(h.Get("Originator")),
-		xApp:            truncateHeader(h.Get("X-App")),
-		userAgent:       truncateUserAgent(h.Get("User-Agent")),
+		deepseekSession:  truncateHeader(h.Get("X-Deepseek-Harness-Session-Id")),
+		xSessionId:       truncateHeader(h.Get("X-Session-Id")),
+		sessionId:        truncateHeader(h.Get("Session-Id")),
+		opencodeSession:  truncateHeader(h.Get("X-Opencode-Session")),
+		originator:       truncateHeader(h.Get("Originator")),
+		xApp:             truncateHeader(h.Get("X-App")),
+		userAgent:        truncateUserAgent(h.Get("User-Agent")),
+		conversationId:   truncateHeader(h.Get("X-Conversation-ID")),
+		clientProduct:    truncateHeader(h.Get("X-Client-Product")),
+		agentPurpose:     truncateHeader(h.Get("X-Agent-Purpose")),
+		zcodeQuerySource: truncateHeader(h.Get("X-Zcode-Query-Source")),
 	}
 }
 
