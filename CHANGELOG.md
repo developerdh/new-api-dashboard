@@ -2,6 +2,17 @@
 
 本项目的所有重要变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.5] - 2026-12-15
+
+### 新增
+
+- **多客户端会话识别**：新增 WorkBuddy、ZCode、Codex Desktop 三个 harness 策略，会话键分别取 `X-Conversation-ID`、`X-Session-Id`、body `prompt_cache_key`；候选头集合扩至 11 个。详见 `docs/dashcam/08-session-aggregation-design.md` §17。
+- **后台请求丢弃**：独立规则表识别 WorkBuddy `conversation_topic` 与 ZCode `session_title`，在采集端直接丢弃（不写 blob 与索引）；规则与客户端策略解耦。
+
+### 修复
+
+- **凭据归属**：采集侧按 New API 归一语义识别凭据（Authorization / x-api-key / x-goog-api-key / mj-api-secret / WS 子协议 / query key），看板为 `tokens.key` 生成多形态指纹别名；只带 `x-api-key` 的请求不再落为 `_anon`。历史 `_anon` 不回填。详见 `docs/dashcam/09-known-defects.md` §1。
+
 ## [0.2.4] - 2026-12-08
 
 ### 新增
