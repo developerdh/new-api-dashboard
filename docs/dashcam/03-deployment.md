@@ -98,7 +98,7 @@ docker build --build-arg VERSION=v0.1.1 -t new-api-dashcam:v0.1.1 .
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `DASHCAM_DIR` | 空（功能关闭） | 与代理的 `DASHCAM_DIR` 指向同一目录；留空时 `/api/dashcam/*` 返回 `available:false` |
-| `DASHCAM_TOKEN_HEADER_PREFIX` | `Bearer sk-` | 指纹重构前缀，必须与实际 Authorization 形态一致 |
+| `DASHCAM_TOKEN_HEADER_PREFIX` | `Bearer sk-,sk-` | 指纹重构前缀集合（逗号分隔，兼容单值）；分别对应 `Authorization`/`x-api-key` 归一形态与裸 `sk-` 形态，必须与实际凭据形态一致。前缀字节不做 trim |
 | `DASHCAM_MAX_WINDOW_DAYS` | 31 | 列表时间窗上限（天），超限直接 400；配置上限 366 |
 | `DASHCAM_MAX_BLOB_BYTES` | 16 MiB | 单文件读取上限（解压后），超出截断并标注 |
 | `DASHCAM_RAW_PREVIEW_BYTES` | 256 KiB | 「原始报文」页签预览上限 |

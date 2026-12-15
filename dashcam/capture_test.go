@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -860,5 +861,158 @@ func TestHandlerBudgetZeroStopsCapture(t *testing.T) {
 	}
 	if h.counters.skipped.Load() != 1 || h.counters.captured.Load() != 0 {
 		t.Fatalf("停采开关应只计 skipped: %+v", h.counters)
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* 凭据形态归一（design.md D1，复现 New API TokenAuth）                  */
+/* ------------------------------------------------------------------ */
+
+func TestCredentialOfForms(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		mut  func(*http.Request)
+		want string
+	}{
+		{
+			name: "Authorization Bearer 原值保留",
+			path: "/v1/chat/completions",
+			mut:  func(r *http.Request) { r.Header.Set("Authorization", "Bearer sk-auth") },
+			want: "Bearer sk-auth",
+		},
+		{
+			name: "裸 sk- 原值保留（看板别名兜底）",
+			path: "/v1/chat/completions",
+			mut:  func(r *http.Request) { r.Header.Set("Authorization", "sk-auth") },
+			want: "sk-auth",
+		},
+		{
+			name: "messages 的 x-api-key 归一为 Bearer 并覆盖 Authorization",
+			path: "/v1/messages",
+			mut: func(r *http.Request) {
+				r.Header.Set("Authorization", "Bearer sk-old")
+				r.Header.Set("X-Api-Key", "sk-xapi")
+			},
+			want: "Bearer sk-xapi",
+		},
+		{
+			name: "非 messages/models 路径的 x-api-key 不被识别",
+			path: "/v1/chat/completions",
+			mut:  func(r *http.Request) { r.Header.Set("X-Api-Key", "sk-xapi") },
+			want: "",
+		},
+		{
+			name: "Gemini query key 归一为 Bearer",
+			path: "/v1beta/models/gemini:generateContent?key=sk-query",
+			mut:  func(r *http.Request) {},
+			want: "Bearer sk-query",
+		},
+		{
+			name: "x-goog-api-key 覆盖 query key",
+			path: "/v1beta/models/gemini:generateContent?key=sk-query",
+			mut: func(r *http.Request) {
+				r.Header.Set("X-Goog-Api-Key", "sk-goog")
+			},
+			want: "Bearer sk-goog",
+		},
+		{
+			name: "WS 子协议 key 归一为 Bearer",
+			path: "/v1/realtime",
+			mut: func(r *http.Request) {
+				r.Header.Add("Sec-WebSocket-Protocol", "realtime")
+				r.Header.Add("Sec-WebSocket-Protocol", "openai-insecure-api-key.sk-ws")
+			},
+			want: "Bearer sk-ws",
+		},
+		{
+			name: "mj-api-secret 兜底",
+			path: "/v1/chat/completions",
+			mut:  func(r *http.Request) { r.Header.Set("Mj-Api-Secret", "sk-mj") },
+			want: "Bearer sk-mj",
+		},
+		{
+			name: "midjourney-proxy 占位由 mj-api-secret 覆盖",
+			path: "/v1/chat/completions",
+			mut: func(r *http.Request) {
+				r.Header.Set("Authorization", "midjourney-proxy")
+				r.Header.Set("Mj-Api-Secret", "sk-mj")
+			},
+			want: "Bearer sk-mj",
+		},
+		{
+			name: "无凭据返回空串",
+			path: "/v1/chat/completions",
+			mut:  func(r *http.Request) {},
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
+			if tc.mut != nil {
+				tc.mut(req)
+			}
+			if got := credentialOf(req); got != tc.want {
+				t.Fatalf("credentialOf = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFingerprintFormsAliases(t *testing.T) {
+	// 同一 token 的两种形态映射到看板默认别名集合（sha256 前 12 位）。
+	bearer := tokenFingerprint("Bearer sk-test")
+	bare := tokenFingerprint("sk-test")
+	if bearer == bare {
+		t.Fatalf("Bearer 与裸 sk- 形态指纹不应相同: %s", bearer)
+	}
+	if !regexpMustMatch(`^[0-9a-f]{12}$`, bearer) || !regexpMustMatch(`^[0-9a-f]{12}$`, bare) {
+		t.Fatalf("指纹格式错误: bearer=%s bare=%s", bearer, bare)
+	}
+	if tokenFingerprint(credentialOf(httptest.NewRequest(http.MethodPost, "/v1/messages", nil))) != "_anon" {
+		t.Fatal("无凭据请求应落 _anon")
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	req.Header.Set("X-Api-Key", "sk-test")
+	if got := tokenFingerprint(credentialOf(req)); got != bearer {
+		t.Fatalf("x-api-key 形态指纹应等于 Bearer 别名: got=%s want=%s", got, bearer)
+	}
+}
+
+func regexpMustMatch(pattern, value string) bool {
+	return regexp.MustCompile(pattern).MatchString(value)
+}
+
+func TestHandlerDoesNotMutateForwardedCredentialHeaders(t *testing.T) {
+	// 红线：凭据识别只用于指纹，转发给上游的请求头逐字节不变。
+	var gotAuth, gotAPIKey string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotAPIKey = r.Header.Get("X-Api-Key")
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestSink(t, func(c *config) { c.Upstream = upstreamURL })
+	h := &handler{cfg: s.cfg, sink: s, proxy: newProxy(s.cfg), counters: s.counters}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"m","messages":[]}`))
+	req.Header.Set("X-Api-Key", "sk-forward-check")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("转发失败: code=%d", w.Code)
+	}
+	if gotAuth != "" {
+		t.Fatalf("采集侧不得注入 Authorization，上游收到 %q", gotAuth)
+	}
+	if gotAPIKey != "sk-forward-check" {
+		t.Fatalf("原 x-api-key 必须保留，上游收到 %q", gotAPIKey)
 	}
 }

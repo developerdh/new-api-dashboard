@@ -885,6 +885,50 @@ func tokenFingerprint(auth string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
+// credentialOf 复现 New API TokenAuth 的凭据归一语义（见 design.md D1），
+// 返回可直接交给 tokenFingerprint 的凭据值；不改写请求头。
+// 顺序与覆盖关系对齐 middleware/auth.go：WS 子协议 → x-api-key（messages/models）
+// → query key → x-goog-api-key → mj-api-secret 兜底。
+func credentialOf(r *http.Request) string {
+	cred := strings.TrimSpace(r.Header.Get("Authorization"))
+	// WS 子协议：openai-insecure-api-key.<key>，逗号分隔取第一个匹配。
+	const insecureKeyPrefix = "openai-insecure-api-key."
+	for _, part := range strings.Split(strings.Join(r.Header.Values("Sec-WebSocket-Protocol"), ","), ",") {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, insecureKeyPrefix) {
+			if key := strings.TrimSpace(strings.TrimPrefix(part, insecureKeyPrefix)); key != "" {
+				cred = "Bearer " + key
+			}
+			break
+		}
+	}
+	path := r.URL.Path
+	// Anthropic Messages / Claude models：x-api-key 覆盖（New API 写回 Bearer）。
+	if strings.Contains(path, "/v1/messages") || strings.Contains(path, "/v1/models") {
+		if key := strings.TrimSpace(r.Header.Get("X-Api-Key")); key != "" {
+			cred = "Bearer " + key
+		}
+	}
+	// Gemini 原生 models：query key 先，x-goog-api-key 再覆盖。
+	geminiModels := path == "/v1/models" || strings.HasPrefix(path, "/v1/models/") ||
+		strings.HasPrefix(path, "/v1beta/models") || strings.HasPrefix(path, "/v1beta/openai/models")
+	if geminiModels {
+		if key := strings.TrimSpace(r.URL.Query().Get("key")); key != "" {
+			cred = "Bearer " + key
+		}
+		if key := strings.TrimSpace(r.Header.Get("X-Goog-Api-Key")); key != "" {
+			cred = "Bearer " + key
+		}
+	}
+	// 兜底：最终为空或 midjourney-proxy 占位时取 mj-api-secret。
+	if cred == "" || cred == "midjourney-proxy" {
+		if key := strings.TrimSpace(r.Header.Get("Mj-Api-Secret")); key != "" {
+			cred = "Bearer " + key
+		}
+	}
+	return cred
+}
+
 // sampled 按调用方指纹判定是否采集（D-P2）：sha256(指纹) % N < K。
 // 无状态判定——同指纹恒定、重启不抖动；成本为一次哈希取模，纳秒级。
 // N=0（关闭）恒为 true，等于未开启抽样时的全量记录行为。
