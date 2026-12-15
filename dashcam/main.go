@@ -125,7 +125,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.counters.skipped.Add(1)
 	default:
 		// 抽样判定（D-P2）在 begin 之前：未抽中的指纹完全不落盘，只进 skipped 计数。
-		fp := tokenFingerprint(r.Header.Get("Authorization"))
+		// 凭据形态复现 New API 归一语义（design.md D1），不改写转发请求头。
+		fp := tokenFingerprint(credentialOf(r))
 		switch {
 		case !h.cfg.sampled(fp):
 			h.counters.skipped.Add(1)

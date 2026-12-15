@@ -75,7 +75,7 @@ $DASHCAM_DIR/
 | 元素 | 规则 | 说明 |
 |---|---|---|
 | 日期目录 | 服务端本地时区 `YYYY-MM-DD` | 与运维习惯一致；跨时区部署需固定 `TZ` |
-| 调用方目录 | `sha256(Authorization)[:12]`，无凭据时为 `_anon` | 不可逆，不泄露密钥 |
+| 调用方目录 | `sha256(凭据归一值)[:12]`，无凭据时为 `_anon`；归一规则见 §4.6 | 不可逆，不泄露密钥 |
 | 文件名（旧布局） | `<trace>` | 优先取 `X-Trace-Id`，其次 `X-Request-Id`，均无则生成 32 位 hex |
 | trace 校验 | `^[A-Za-z0-9._-]{8,71}$` | 同时防路径穿越 |
 | 段文件名（D-P5） | `seg-<HH>-<seq>.pack` | HH 为记录所属小时，seq 当天接续递增；达 32 MB 或跨小时滚动 |
@@ -88,19 +88,34 @@ New API 不透传用户身份，请求中只有 `sk-...` 形式的密钥，代�
 
 | 方案 | 否决理由 |
 |---|---|
-| 代理连数据库反查 | 破坏“零外部依赖”，数据库故障会牵连转发 |
+| 代理连数据库反查 | 破坏"零外部依赖"，数据库故障会牵连转发 |
 | 代理定时拉取 New API 管理接口 | 引入凭据与额外接口依赖，失败路径复杂 |
-| 请求头注入用户信息 | 需要在 New API 侧改造，违反“不改 New API” |
+| 请求头注入用户信息 | 需要在 New API 侧改造，违反"不改 New API" |
 
 因此用调用方指纹代替。指纹与 token 一一对应，而 token 属于某个用户；看板读取时用指纹反查 `tokens.key` 得到 `user_id`，聚合维度不受影响。
 
-拼接规则（看板实现细节，实测确认）：代理哈希的是**完整 Authorization 头字符串**（`strings.TrimSpace` 后的原值），而 `tokens.key` 是 **48 字符、不含 `sk-`** 的密钥本体。因此看板必须拼回前缀再哈希：
+拼接规则（看板实现细节，实测确认）：代理哈希的是**凭据归一后的完整值**（`strings.TrimSpace` 后），而 `tokens.key` 是 **48 字符、不含 `sk-`** 的密钥本体。因此看板必须拼回前缀再哈希：
 
 ```text
-fp = sha256("Bearer sk-" + tokens.key)[:12]
+fp = sha256(prefix + tokens.key)[:12]
 ```
 
-前缀由 `DASHCAM_TOKEN_HEADER_PREFIX` 配置（默认 `Bearer sk-`）。实测：`tokens.id=1 / user_id=1` → `dbbbf1891a47`，与索引 `u`、目录名完全一致。前缀与实际发送形态不一致时表现为**查不到会话**（漏配），不会错配到其他用户。
+`prefix` 集合由 `DASHCAM_TOKEN_HEADER_PREFIX` 配置（默认 `Bearer sk-,sk-`，逗号分隔）。采集侧按 New API `TokenAuth()` 的归一语义识别凭据形态（详见 §4.6），`Authorization` 与 `x-api-key` 等形态归一为 `Bearer <key>`，裸 `sk-` 形态由别名兜底。实测：`tokens.id=1 / user_id=1` → `dbbbf1891a47`，与索引 `u`、目录名完全一致。前缀与调用方形态不一致时表现为**查不到会话**（漏配），不会错配到其他用户。
+
+### 4.6 凭据形态归一（归属链路）
+
+采集侧 `credentialOf(r)` 复现 New API `middleware/auth.go` 的 `TokenAuth()` 覆盖顺序（2026-12-12 源码核对），仅用于指纹计算，不改写转发请求头：
+
+| 顺序 | 条件 | 动作 |
+|---|---|---|
+| 1 | `Sec-WebSocket-Protocol` 含 `openai-insecure-api-key.<key>` | `cred = "Bearer " + key` |
+| 2 | 路径含 `/v1/messages` 或 `/v1/models`，`x-api-key` 非空 | 覆盖 cred（归一为 `Bearer <key>`） |
+| 3 | Gemini models 路径，query `key` 非空 | 覆盖 cred |
+| 4 | 同上，`x-goog-api-key` 非空 | 再覆盖 cred |
+| 5 | cred 为空或 `midjourney-proxy`，`mj-api-secret` 非空 | 兜底 `Bearer <key>` |
+| 6 | 全空 | `_anon` |
+
+多凭据并存时按此覆盖顺序，不简化为"Authorization 优先"——否则 `/v1/messages` 同时带两种凭据会错配用户。出处与裁决见 `09-known-defects.md` 归属章。
 
 ### 4.3 原子性
 
@@ -143,7 +158,7 @@ flags: bit0=req gzip(qz)  bit1=res gzip(rz)  bit2=req 截断  bit3=res 截断
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `t` | string | trace id，等于文件名 |
-| `u` | string | 调用方指纹，等于二级目录名 |
+| `u` | string | 调用方指纹（凭据归一值 `sha256[:12]`），等于二级目录名；无凭据为 `_anon` |
 | `d` | string | 开始时间，RFC3339Nano |
 | `p` | string | 请求路径 |
 | `m` | string | 模型名，仅从请求体前 8 KB 提取，非完整解析 |
@@ -157,7 +172,7 @@ flags: bit0=req gzip(qz)  bit1=res gzip(rz)  bit2=req 截断  bit3=res 截断
 | `e` | string | 上游错误信息，成功时省略 |
 | `ip` | string | 客户端 IP |
 | `k` | string | 会话键哈希（sha256(key) 前 16 位十六进制），无会话标识时省略 |
-| `h` | string | 客户端 harness 名（识别结果，仅标签不参与聚合）：采集端固定词表 `dsh / codex / claude-code / opencode`，随演进可加词；读取侧宽松校验 `[a-z0-9-]{1,32}`，未识别客户端省略 |
+| `h` | string | 客户端 harness 名（识别结果，仅标签不参与聚合）：采集端固定词表 `dsh / codex / claude-code / opencode / codex-desktop / workbuddy / zcode`，随演进可加词；读取侧宽松校验 `[a-z0-9-]{1,32}`，未识别客户端省略 |
 | `pt` / `ct` | int | token 用量：输入 / 输出。采集时从响应正文 best-effort 提取（尾部窗口扫描 usage 对象，`dashcam/usage.go`），失败或旧版采集省略 |
 | `cc` / `cw` | int | token 用量：缓存命中输入 / 缓存写入。零值省略 |
 | `seg` | string | 段式打包（D-P5）：记录所在段文件名 `seg-<HH>-<seq>.pack`。**缺失 = 旧的两文件布局**（`<trace>.req[.gz]` / `.res[.gz]`），读取方按此选路径 |

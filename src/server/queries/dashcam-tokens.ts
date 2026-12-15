@@ -5,9 +5,9 @@
  * 这里只做一件事：把 `tokens.key` 用与代理**完全相同**的算法重算成 12 位指纹，
  * 得到 `指纹 → {token_id, user_id}` 映射。
  *
- * 算法一致性（实测，见 `05-dashboard-plan.md` §0）：
- *   代理：`sha256(strings.TrimSpace(Authorization))[:12]`
- *   这里：`sha256(prefix + key)[:12]`，prefix 默认 `Bearer sk-`
+ * 算法一致性（实测，见 `05-dashboard-plan.md` §0 与 change D1）：
+ *   代理：`sha256(strings.TrimSpace(凭据))[:12]`（凭据形态按 New API 归一）
+ *   这里：`sha256(prefix + key)[:12]`，prefix 集合默认 `Bearer sk-` + `sk-`
  *   测试机实测：`tokens.id=1 / user_id=1` → `dbbbf1891a47`，与索引 `u`、目录名一致。
  *
  * 安全：`key` 只在函数内参与哈希，**不出作用域、不进日志、不进响应**；
@@ -55,12 +55,24 @@ interface TokenRow {
 }
 
 /**
- * 前缀可配：换 header 形态（如 `x-api-key`）时不需要改代码。
- * 刻意 **不 trim**：前缀属于协议字节，多一个空格就该对不上。
+ * 默认前缀集合：Authorization 形态（`Bearer sk-`）与裸 sk- 形态（x-api-key 等归一后）。
+ * 覆盖关系见 design.md D1；采集侧对归一后的凭据取 sha256[:12]，看板需覆盖两种形态。
  */
-export function tokenHeaderPrefix(): string {
+export const DEFAULT_TOKEN_HEADER_PREFIXES = [DEFAULT_TOKEN_HEADER_PREFIX, "sk-"] as const;
+
+/**
+ * 前缀列表可配（逗号分隔，向后兼容单值）。刻意 **不 trim**：前缀属于协议字节，
+ * 多一个空格就该对不上；仅按逗号切分。
+ */
+export function tokenHeaderPrefixes(): string[] {
   const raw = process.env.DASHCAM_TOKEN_HEADER_PREFIX;
-  return raw === undefined ? DEFAULT_TOKEN_HEADER_PREFIX : raw;
+  if (raw === undefined) return [...DEFAULT_TOKEN_HEADER_PREFIXES];
+  return raw.split(",");
+}
+
+/** 单值入口，保留给既有调用方（返回列表首项）。 */
+export function tokenHeaderPrefix(): string {
+  return tokenHeaderPrefixes()[0];
 }
 
 /** 与 `dashcam/capture.go` 的 `tokenFingerprint` 同构。 */
@@ -68,21 +80,23 @@ export function fingerprintOfKey(key: string, prefix: string = tokenHeaderPrefix
   return createHash("sha256").update(`${prefix}${key}`, "utf8").digest("hex").slice(0, 12);
 }
 
-/** 纯函数：行 → 指纹对（便于单测，不碰缓存与连接池）。 */
+/** 纯函数：行 → 多形态指纹对（便于单测，不碰缓存与连接池）。 */
 export function buildFingerprintPairs(
   rows: readonly TokenRow[],
-  prefix: string = tokenHeaderPrefix(),
+  prefixes: readonly string[] = tokenHeaderPrefixes(),
 ): TokenFingerprintPair[] {
   const seen = new Set<string>();
   const pairs: TokenFingerprintPair[] = [];
   for (const row of rows) {
     const key = typeof row.key === "string" ? row.key : "";
     if (key === "") continue;
-    const fp = fingerprintOfKey(key, prefix);
-    // 48 bit 碰撞概率极低，但真撞上时不能把两条 token 混为一谈
-    if (seen.has(fp)) continue;
-    seen.add(fp);
-    pairs.push({ tokenId: Number(row.id), userId: Number(row.user_id), fp });
+    for (const prefix of prefixes) {
+      const fp = fingerprintOfKey(key, prefix);
+      // 48 bit 碰撞概率极低，但真撞上时不能把两条 token 混为一谈
+      if (seen.has(fp)) continue;
+      seen.add(fp);
+      pairs.push({ tokenId: Number(row.id), userId: Number(row.user_id), fp });
+    }
   }
   return pairs;
 }

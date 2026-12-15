@@ -50,6 +50,15 @@ curl -s http://127.0.0.1:3090/v1/chat/completions \
 
 find /var/lib/new-api-dashboard/dashcam/blobs -name '0123456789abcdef*'
 tail -1 /var/lib/new-api-dashboard/dashcam/index/$(date +%F).ndjson
+
+# Anthropic 形态：只有 x-api-key 时也应归属到同一 token（不再落 _anon）
+curl -s http://127.0.0.1:3090/v1/messages \
+  -H "x-api-key: sk-test" -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -H "X-Trace-Id: 0123456789abcdef0123456789abcdef" \
+  -d '{"model":"claude-3-5-haiku","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
+
+# 两条记录的 u 应一致（同一凭据归一为 Bearer sk-test）；无凭据请求落 _anon
 ```
 
 第二条请求走的就是代理：能拿到响应且 `blobs/` 出现对应文件、`index/` 追加了一行，说明采集已生效。

@@ -40,7 +40,14 @@ $DASHCAM_DIR/
 
 说明：
 
-- 代理**拿不到 user_id**（new-api 不透传），因此用 `sha256(Authorization)` 前 12 位作为调用方维度。看板读取时用该指纹反查 token → user。
+- 代理**拿不到 user_id**（new-api 不透传），因此用凭据值的 `sha256` 前 12 位作为调用方维度。看板读取时用该指纹反查 token → user。
+- 凭据形态按 New API `TokenAuth()` 的归一语义识别（不改写转发请求头）：
+  - `Authorization`（任意路径，原值参与哈希）；
+  - `/v1/messages`、`/v1/models` 路径的 `x-api-key`（归一为 `Bearer <key>`，覆盖前者）；
+  - Gemini models 路径的 query `key`、`x-goog-api-key`（依次覆盖）；
+  - Realtime 子协议 `openai-insecure-api-key.<key>`（最先写入，可被后续覆盖）；
+  - 上述为空或 `midjourney-proxy` 时取 `mj-api-secret` 兜底；全空落 `_anon`。
+  - 详细覆盖顺序与出处见 `docs/dashcam/09-known-defects.md`。
 - 段式打包（D-P5）：一条记录 = `[magic "DCPK"][reqLen][resLen][flags]` + req||res payload，索引带 `seg`/`off`/`ln` 定位；req/res 各自按 `GZIP_THRESHOLD` 独立判定压缩；段达 32 MB 或跨小时滚动。
 - 旧布局（`<trace>.req[.gz]` / `.res[.gz]`）由旧版二进制所写，索引无 `seg` 字段，看板按旧行读取，不做数据迁移。
 - 落盘/压缩/索引由后台 worker 执行（转发路径只做内存缓冲 + 入队），gzip 在 worker 内存直达。
