@@ -30,12 +30,14 @@ import { ThreadUserInputs } from "@/components/dashcam/thread-user-inputs";
 import { TokenPair } from "@/components/dashcam/token-pair";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { formatBytes, formatDateTimeSecond, formatNumber } from "@/lib/format";
+import { formatBytes, formatDateTimeSecond, formatNumber, formatPercent } from "@/lib/format";
+import { computeEffectiveUsage } from "@/lib/token-summary";
 import { useApi } from "@/lib/use-api";
 import { cn } from "@/lib/utils";
 import type {
   DashcamBlock,
   DashcamConversationRow,
+  DashcamProtocol,
   DashcamSessionDetail,
   DashcamThread,
   DashcamThreadTurn,
@@ -54,62 +56,73 @@ function SectionTitle({ children, aside }: { children: ReactNode; aside?: ReactN
 
 /**
  * 会话级 token 汇总：服务端从索引字段累加，不读正文。
- * 总计沿用平台口径（Σ输入 + Σ输出）；缓存命中是输入的细分，不与输入并列相加。
+ * 展示有效口径——总计 = 有效输入 + 输出；Anthropic 的有效输入含缓存读写，
+ * OpenAI 语义的 prompt_tokens 已含缓存，不重复相加（见 docs/db-schema-notes.md §3.7）。
  */
 function ConversationTokenSummary({
   usage,
   turns,
+  protocol,
 }: {
   usage?: DashcamUsage;
   turns?: number;
+  protocol?: DashcamProtocol;
 }) {
-  if (usage === undefined) {
+  const effective = computeEffectiveUsage(usage, protocol);
+  if (effective === undefined) {
     return (
       <span className="text-muted-foreground" title="旧采集记录没有 token 字段">
         Token —
       </span>
     );
   }
-  const { promptTokens, completionTokens } = usage;
-  const total =
-    promptTokens === undefined || completionTokens === undefined
-      ? undefined
-      : promptTokens + completionTokens;
-  const cached = usage.cachedTokens ?? 0;
-  const cacheWrite = usage.cacheWriteTokens ?? 0;
+  const {
+    inputTokens,
+    outputTokens,
+    effectiveInputTokens,
+    effectiveTotalTokens,
+    cachedTokens,
+    cacheWriteTokens,
+    cacheOutsidePrompt,
+    cacheHitRate,
+  } = effective;
   const coverage = turns === undefined ? "" : ` · ${turns} 轮有 token 数据`;
+  const display = (value: number | undefined) => (value === undefined ? "—" : formatNumber(value));
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5">
       <span
         className="rounded-md border px-1.5 py-0.5 tabular-nums"
-        title={`会话内累计：总计 = Σ输入 + Σ输出（OpenAI 语义已含缓存命中；Anthropic 缓存另见标签）。字段缺失显示 —${coverage}`}
+        title={`会话内累计：总计 = 有效输入 + 输出；有效输入 = 新输入${cacheOutsidePrompt ? " + 缓存读 + 缓存写" : "（该协议语义下已含缓存读）"}。字段缺失显示 —${coverage}`}
       >
-        总计 {total === undefined ? "—" : formatNumber(total)}
+        总计 {display(effectiveTotalTokens)}
       </span>
       <span
         className="rounded-md bg-info/15 px-1.5 py-0.5 tabular-nums text-info"
-        title="输入 token 累计"
+        title={`输入 token 累计（有效口径）：新输入${display(inputTokens)}${cacheOutsidePrompt ? ` + 缓存读 ${formatNumber(cachedTokens)} + 缓存写 ${formatNumber(cacheWriteTokens)}` : "（prompt_tokens 已含缓存，不重复计）"}`}
       >
-        输入 {promptTokens === undefined ? "—" : formatNumber(promptTokens)}
+        输入 {display(effectiveInputTokens)}
       </span>
       <span
         className="rounded-md bg-success/15 px-1.5 py-0.5 tabular-nums text-success"
         title="输出 token 累计"
       >
-        输出 {completionTokens === undefined ? "—" : formatNumber(completionTokens)}
+        输出 {display(outputTokens)}
       </span>
       <span
         className="rounded-md bg-warning/20 px-1.5 py-0.5 text-[10px] tabular-nums text-warning"
-        title="缓存命中输入 token 累计（属于输入的一部分）"
+        title={`缓存命中输入 token 累计；命中率 = 缓存读 / 有效输入${cacheHitRate === undefined ? "（分母未知或为 0）" : ` = ${formatPercent(cacheHitRate)}`}`}
       >
-        缓存命中 {formatNumber(cached)}
+        缓存命中 {formatNumber(cachedTokens)}
+        {cacheHitRate === undefined ? null : (
+          <span className="ml-1">· {formatPercent(cacheHitRate)}</span>
+        )}
       </span>
-      {cacheWrite > 0 ? (
+      {cacheWriteTokens > 0 ? (
         <span
           className="rounded-md bg-warning/20 px-1.5 py-0.5 text-[10px] tabular-nums text-warning"
           title="缓存写入 token 累计（Anthropic 专有）"
         >
-          缓存写入 {formatNumber(cacheWrite)}
+          缓存写入 {formatNumber(cacheWriteTokens)}
         </span>
       ) : null}
     </span>
@@ -643,6 +656,7 @@ export function DashcamThreadDialog({
                   <ConversationTokenSummary
                     usage={conversation.usage}
                     turns={conversation.usageTurns}
+                    protocol={conversation.last.protocol}
                   />
                   {conversation.failedCount > 0 ? (
                     <>

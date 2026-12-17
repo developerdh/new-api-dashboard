@@ -485,15 +485,32 @@ function nestedNumber(record: JsonRecord | undefined, parent: string, key: strin
   return asNumber(asRecord(record?.[parent])?.[key]);
 }
 
+/**
+ * 通用 usage 读取（openai-chat / completions / unknown 共用）。
+ *
+ * 字段优先级与采集端 dashcam/usage.go 的 parseUsageObject 一致：
+ * prompt_tokens → input_tokens；prompt_tokens_details → input_tokens_details → cache_read_input_tokens；
+ * 另读 cache_creation_input_tokens。这样 unknown 路径下收到 Anthropic 格式响应时
+ * 也能提取缓存字段，不会与索引字段（pt/ct/cc/cw）产生口径缺口。
+ */
 function readOpenAiUsage(value: unknown): Usage | undefined {
   const record = asRecord(value);
   if (record === undefined) return undefined;
-  const prompt = asNumber(record.prompt_tokens);
-  const completion = asNumber(record.completion_tokens);
+  const prompt = asNumber(record.prompt_tokens) ?? asNumber(record.input_tokens);
+  const completion = asNumber(record.completion_tokens) ?? asNumber(record.output_tokens);
   const total = asNumber(record.total_tokens);
-  // OpenAI / 兼容网关：prompt_tokens_details.cached_tokens
-  const cached = nestedNumber(record, "prompt_tokens_details", "cached_tokens");
-  if (prompt === undefined && completion === undefined && total === undefined && cached === undefined) {
+  const cached =
+    nestedNumber(record, "prompt_tokens_details", "cached_tokens") ??
+    nestedNumber(record, "input_tokens_details", "cached_tokens") ??
+    asNumber(record.cache_read_input_tokens);
+  const cacheWrite = asNumber(record.cache_creation_input_tokens);
+  if (
+    prompt === undefined &&
+    completion === undefined &&
+    total === undefined &&
+    cached === undefined &&
+    cacheWrite === undefined
+  ) {
     return undefined;
   }
   return {
@@ -501,6 +518,7 @@ function readOpenAiUsage(value: unknown): Usage | undefined {
     ...(completion === undefined ? {} : { completionTokens: completion }),
     ...(total === undefined ? {} : { totalTokens: total }),
     ...(cached === undefined ? {} : { cachedTokens: cached }),
+    ...(cacheWrite === undefined ? {} : { cacheWriteTokens: cacheWrite }),
   };
 }
 

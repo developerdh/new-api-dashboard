@@ -122,6 +122,49 @@ describe("extractUsage", () => {
     expect(usage).toMatchObject({ promptTokens: 300, completionTokens: 20, cachedTokens: 250 });
   });
 
+  it("unknown 路径下的 Anthropic 格式响应：与采集端字段一样提取缓存读写", () => {
+    const usage = extractUsage({
+      path: "/v1/legacy-proxy",
+      responseText: JSON.stringify({
+        choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        usage: {
+          input_tokens: 500,
+          output_tokens: 30,
+          cache_read_input_tokens: 400,
+          cache_creation_input_tokens: 60,
+        },
+      }),
+      truncated: false,
+    });
+    expect(usage).toMatchObject({
+      promptTokens: 500,
+      completionTokens: 30,
+      cachedTokens: 400,
+      cacheWriteTokens: 60,
+    });
+  });
+
+  it("chat 响应含 Anthropic 字段名：prompt_tokens 优先，缓存读兜底", () => {
+    const usage = extractUsage({
+      path: "/v1/chat/completions",
+      responseText: JSON.stringify({
+        choices: [{ message: { content: "ok" } }],
+        usage: {
+          prompt_tokens: 1000,
+          completion_tokens: 20,
+          input_tokens: 9999,
+          cache_read_input_tokens: 800,
+        },
+      }),
+      truncated: false,
+    });
+    expect(usage).toMatchObject({
+      promptTokens: 1000,
+      completionTokens: 20,
+      cachedTokens: 800,
+    });
+  });
+
   it("无 usage / 坏正文 → undefined", () => {
     expect(
       extractUsage({
